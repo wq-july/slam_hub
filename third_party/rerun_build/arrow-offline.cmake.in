@@ -1,0 +1,3 @@
+# 在 Arrow 自己的配置进程中指定本地依赖，生成的下载步骤不再包含网络 URL。
+set(ENV{ARROW_XSIMD_URL} "@archive_dir@/xsimd-13.0.0.tar.gz")
+set(ENV{ARROW_MIMALLOC_URL} "@archive_dir@/mimalloc-v2.0.6.tar.gz")

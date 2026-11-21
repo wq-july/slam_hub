@@ -1,0 +1,121 @@
+{
+  "source_session": "output/run-1795070393629137321/session-1-1700772077604175345",
+  "status": "The original failed run is retained as diagnosis. The default 60-degree excitation gate has been disabled; a no-gate replay through the first 90-degree turn was checked.",
+  "time_origin": "First received reference INS timestamp",
+  "initialization_s": 153.81961512565613,
+  "initial_estimate_rpy_deg": [
+    4.598598080847416,
+    0.4746063494068996,
+    55.95691497383979
+  ],
+  "initial_reference_imu_rpy_deg": [
+    0.6119528036684143,
+    -0.004859370698447862,
+    56.234858111473585
+  ],
+  "initial_error_rpy_deg": [
+    3.986645277179008,
+    0.4794657201053383,
+    -0.2779431376337982
+  ],
+  "reference_orientation_conversion": "raw RFU INS orientation right-multiplied by Rz(+90deg), inverse of configured reference_to_imu rotation after FLU composition",
+  "keyframe_policy": {
+    "distance_m": 0.5,
+    "rotation_deg": 5,
+    "min_interval_s": 0.2,
+    "note": "Actual keyframe timing not saved in failed run; new diagnostics log interval, displacement and rotation."
+  },
+  "intervals": [
+    {
+      "start_s": 290,
+      "end_s": 300,
+      "gnss_accepted_fraction": 1.0,
+      "antenna_xy_residual_median_m": 0.7400909049870286,
+      "antenna_xy_residual_max_m": 1.2488678999602145,
+      "yaw_error_median_deg": -0.19428571293317987
+    },
+    {
+      "start_s": 300,
+      "end_s": 310,
+      "gnss_accepted_fraction": 1.0,
+      "antenna_xy_residual_median_m": 0.5929727594708958,
+      "antenna_xy_residual_max_m": 1.0214860572428046,
+      "yaw_error_median_deg": 0.01817721453008403
+    },
+    {
+      "start_s": 310,
+      "end_s": 320,
+      "gnss_accepted_fraction": 1.0,
+      "antenna_xy_residual_median_m": 3.235559123692687,
+      "antenna_xy_residual_max_m": 4.958901426321638,
+      "yaw_error_median_deg": -0.23221718267228653
+    },
+    {
+      "start_s": 320,
+      "end_s": 330,
+      "gnss_accepted_fraction": 0.03695652173913044,
+      "antenna_xy_residual_median_m": 25.001673461582225,
+      "antenna_xy_residual_max_m": 55.760373001218525,
+      "yaw_error_median_deg": -0.28589101462398503
+    },
+    {
+      "start_s": 330,
+      "end_s": 340,
+      "gnss_accepted_fraction": 0.0,
+      "antenna_xy_residual_median_m": 96.73504042992883,
+      "antenna_xy_residual_max_m": 147.0928953443438,
+      "yaw_error_median_deg": -0.3654738524250405
+    },
+    {
+      "start_s": 340,
+      "end_s": 350,
+      "gnss_accepted_fraction": 0.0,
+      "antenna_xy_residual_median_m": 207.87175447432972,
+      "antenna_xy_residual_max_m": 277.609713527094,
+      "yaw_error_median_deg": -0.372159784505925
+    },
+    {
+      "start_s": 350,
+      "end_s": 360,
+      "gnss_accepted_fraction": 0.0,
+      "antenna_xy_residual_median_m": 358.6784120152827,
+      "antenna_xy_residual_max_m": 449.93505295356965,
+      "yaw_error_median_deg": -0.3890775538810374
+    },
+    {
+      "start_s": 360,
+      "end_s": 390,
+      "gnss_accepted_fraction": 0.0,
+      "antenna_xy_residual_median_m": 790.5770889609655,
+      "antenna_xy_residual_max_m": 1226.7555372305949,
+      "yaw_error_median_deg": -0.37323764184122865
+    }
+  ],
+  "diagnosis": "In the failed run, roll error already existed before the first turn and GNSS innovation rejection became persistent around 320s, so the turn exposed an existing IMU/initialization inconsistency. The no-gate replay on the same recording initialized at 146.73s relative to first INS; through 360s its yaw error stayed below 1.20 degrees and all recorded GNSS updates were accepted. This supports restoring early initialization and allowing the filter to converge; it does not prove the exact ROS run's scheduling behavior.",
+  "no_gate_replay_validation": {
+    "recording": "/tmp/msfslam-turn-no-gate-360s-record/run-1795074008472213806",
+    "duration_s": 360.003,
+    "initialization_s_from_first_ins": 146.7301,
+    "poses": 57520,
+    "gnss_updates": 9811,
+    "gnss_accepted_fraction": 1.0,
+    "max_abs_yaw_error_deg": 1.20,
+    "first_turn_keyframes_290_320s": {
+      "count": 12,
+      "interval_median_s": 0.299958,
+      "interval_max_s": 0.299958,
+      "rotation_median_deg": 0.627796,
+      "rotation_p95_deg": 3.752842,
+      "rotation_max_deg": 6.32033
+    },
+    "antenna_xy_residual_median_310_320": 0.37,
+    "final_position_enu_m": [25.191, 995.301, 6.244],
+    "excitation_gate_default": false
+  },
+  "limitations": [
+    "Actual BA/BG and LiDAR rejection history were not saved in the failed session.",
+    "Motion startup scheduling/drop pattern of the failed ROS run was not reproduced exactly.",
+    "The no-gate check is an SDK replay of the saved recording, not a rerun through the user's exact ROS/DDS scheduling path.",
+    "The 810-second sparse-cloud replay still waited for the gate when explicitly run with initialization cloud stride 3; that artificial gate-enabled mode is not the default configuration."
+  ]
+}

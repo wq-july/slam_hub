@@ -1,0 +1,93 @@
+{
+  "dataset": "NavINST Urban01 Day",
+  "evaluation": "Same sensor timestamps; fixed shared ENU origin; no pose/trajectory fitting; INS used for diagnostics only",
+  "snapshot_sampling": "approximately 10Hz SDK state snapshots at raw cloud callbacks, deduplicated by timestamp",
+  "gnss_comparison_point": "GNSS antenna = IMU position + estimated rotation * [-0.288,0,0.1]m",
+  "counts": "last periodic frontend report, not independently recounted at end of replay",
+  "cases": {
+    "before_450s_without_image_timestamps": {
+      "samples": 3007,
+      "first_seconds": 146.76335906982422,
+      "last_seconds": 449.95029854774475,
+      "yaw_initial_deg": 0.6818709670066028,
+      "yaw_last_deg": 7.903575755174501,
+      "yaw_rms_deg": 5.397060629472689,
+      "yaw_max_abs_deg": 7.928869302014618,
+      "gnss_antenna_xy_rms_m": 29.01679462738719,
+      "gnss_antenna_xy_last_m": 76.524697589668,
+      "gnss_antenna_up_rms_m": 1.6055686157109577,
+      "ins_imu_xy_rms_m": 28.909054580158596,
+      "ins_imu_xy_last_m": 76.422904950827,
+      "gyro_bias_z_last_rad_s": -0.0002151059424123256,
+      "gnss_accepted": 8772,
+      "gnss_rejected": 5066,
+      "wheel_accepted": null,
+      "wheel_rejected": null
+    },
+    "after_450s_without_image_timestamps": {
+      "samples": 3007,
+      "first_seconds": 146.76335906982422,
+      "last_seconds": 449.95029854774475,
+      "yaw_initial_deg": 1.3522527794366965,
+      "yaw_last_deg": 1.0866862184509216,
+      "yaw_rms_deg": 1.1952672105604243,
+      "yaw_max_abs_deg": 2.0713842423420203,
+      "gnss_antenna_xy_rms_m": 1.4076733763203286,
+      "gnss_antenna_xy_last_m": 0.5750280561658164,
+      "gnss_antenna_up_rms_m": 0.6920100325877224,
+      "ins_imu_xy_rms_m": 1.8864550760911387,
+      "ins_imu_xy_last_m": 1.3918349882948509,
+      "gyro_bias_z_last_rad_s": 4.856484177799849e-05,
+      "gnss_accepted": 13817,
+      "gnss_rejected": 0,
+      "wheel_accepted": 5005,
+      "wheel_rejected": 17,
+      "wheel_scale": 1.0031710493267145,
+      "wheel_bias_mps": -0.055397246199943684,
+      "wheel_scale_std": 0.0018986214619818008,
+      "wheel_bias_std_mps": 0.014848901955491708
+    },
+    "after_810s_with_image_timestamps": {
+      "samples": 6576,
+      "first_seconds": 146.76335906982422,
+      "last_seconds": 809.9235372543335,
+      "yaw_initial_deg": 0.7210811806544655,
+      "yaw_last_deg": -0.1796127845866522,
+      "yaw_rms_deg": 0.372593393039496,
+      "yaw_max_abs_deg": 1.3383471961642783,
+      "gnss_antenna_xy_rms_m": 0.9300007895157295,
+      "gnss_antenna_xy_last_m": 0.34124293929009364,
+      "gnss_antenna_up_rms_m": 0.5752578182707392,
+      "ins_imu_xy_rms_m": 1.393910294746969,
+      "ins_imu_xy_last_m": 0.5848602618061682,
+      "gyro_bias_z_last_rad_s": 6.105852545918235e-05,
+      "gnss_accepted": 30404,
+      "gnss_rejected": 0,
+      "wheel_accepted": 11014,
+      "wheel_rejected": 17,
+      "wheel_scale": 1.0020542703045472,
+      "wheel_bias_mps": -0.12803563737197385,
+      "wheel_scale_std": 0.001402050807193664,
+      "wheel_bias_std_mps": 0.013515721308111343
+    }
+  },
+  "complete_input_counts": {
+    "imu": 161996,
+    "cloud_messages": 8031,
+    "gnss": 37267,
+    "wheel": 13501,
+    "image_timestamps": 24304
+  },
+  "fixes": [
+    "persistent static gyro bias prior",
+    "KVH gyro noise and bias-walk tuning",
+    "17D filter with wheel scale and bias states",
+    "wheel innovation gate"
+  ],
+  "limitations": [
+    "single dataset segment",
+    "NHC vehicle mounting/axle lever remains approximate",
+    "local covariance ignores some map point correlations",
+    "image payloads omitted; only frame timestamps replayed"
+  ]
+}

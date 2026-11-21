@@ -1,0 +1,134 @@
+# M3DGR Dynamic03: Livox Avia lidar + Avia IMU (acceleration already in m/s^2).
+# Calibration: https://github.com/sjtuyinjie/M3DGR/blob/main/calibration.md
+# All extrinsics below target avia_imu, NOT camera_imu or mid360_imu.
+schema_version: 1
+lio:
+  static_duration_s: 5.0
+  window_duration_s: 5.0
+  max_keyframes: 40
+  keyframe_interval_s: 0.125
+  voxel_size_m: 0.2
+  max_points: 2000
+  min_matches: 30
+  correspondence_distance_m: 1.0
+  geometry_sigma_m: 0.05
+  registration_position_std_m: 0.1  # 帧级相关误差下限，初始调参值。
+  registration_rotation_std_deg: 0.5
+  gyro_noise_floor: 0.001
+  accel_noise_floor: 0.03
+  gyro_walk_floor: 0.0001
+  accel_walk_floor: 0.001
+# Initialization uses valid GNSS position/velocity; RTK fixed is not required.
+gnss_initialization:
+  min_speed_mps: 1.0  # 仅 gnss 模式：用 ENU 速度确定航向；window 模式不使用速度航向。
+  max_angular_speed_rad_s: 0.35
+  position_std_m: [3.0, 3.0, 5.0]  # Fallback 1-sigma priors, NOT receiver accuracy.
+  velocity_std_mps: [0.5, 0.5, 0.5]
+  roll_pitch_std_rad: 0.1  # Start level with uncertainty; no static DR calibration.
+  gyro_bias_std: 0.001
+  accel_bias_std: 0.1
+  allowed_statuses: [SINGLE, PSRDIFF, PPP, RTK_FLOAT, RTK_INTEGER, OK, GOOD]
+  max_position_std_m: [5.0, 5.0, 10.0]
+  max_velocity_std_mps: [1.0, 1.0, 1.0]
+  max_heading_std_deg: 10.0
+  min_satellites: 6
+  min_good_samples: 5
+  min_good_duration_s: 0.5
+  max_gnss_gap_s: 1.0
+  max_imu_time_offset_s: 0.02
+# Continuous-time noise densities; zeros are uncalibrated placeholders.
+# gyro: rad/s/sqrt(Hz), accel: m/s^2/sqrt(Hz)
+# bias random walks: (rad/s)/sqrt(s), (m/s^2)/sqrt(s)
+# Position aiding is independent of GNSS initialization. Disable only for A/B checks.
+gnss_position:
+  enabled: true
+  # ENU 1-sigma floors/fallbacks in meters; tuning values, not calibrated specs.
+  single_std_floor_m: [1.0, 1.0, 2.0]
+  differential_std_floor_m: [1.0, 1.0, 2.0]
+  float_std_floor_m: [0.3, 0.3, 0.6]
+  fixed_std_floor_m: [0.03, 0.03, 0.06]
+  innovation_gate: 5.0  # sqrt(NIS) for the complete 3D position observation.
+imu_noise:
+  gyro: 0.0
+  accel: 0.0
+  gyro_bias: 0.0
+  accel_bias: 0.0
+topics:
+  imu: "/livox/avia/imu"
+  # adapter::ToCan maps signed odometry speed into the SDK wheel-speed input.
+  odom: "/odom"
+  image: "/camera/color/image_raw/compressed"
+  lidar: "/livox/avia/lidar"
+  gnss: "/ublox_driver/receiver_pvt"
+enable_image: true
+enable_lidar: true
+enable_gnss: true
+image_compressed: true
+point_cloud_preprocess:
+  window_enabled: true
+  duration_ms: 100.0
+  max_wait_ms: 200.0
+  reorder_margin_ms: 1.0  # 相邻消息采样时间交叠的容许裕量。
+  voxel_size_m: 0.0      # 默认关闭降采样；例如设为 0.1 表示 10 cm 体素。
+# PVT preserves receiver velocity, accuracy and validity. GNSS week/tow is GPST.
+# For this December 2024 bag GPST - UTC = 18 s.
+gnss_format: "ublox_pvt"
+gnss_time_offset_s: -18.0
+
+# Windows Viewer: rerun --bind 0.0.0.0 --port 9876
+# WSL2 NAT: replace 127.0.0.1 with the Windows host IP (ip route show default).
+# Mirrored networking: 127.0.0.1 works. SDK and Viewer version: 0.43.2.
+recording:
+  enabled: false
+  directory: "../output"  # 相对配置文件；每次运行/重新初始化独立保存。
+  map_voxel_size_m: 0.3  # 保存全局 PCD 的体素边长，与显示独立。
+visualization:
+  enabled: true
+  url: "rerun+http://127.0.0.1:9876/proxy"
+  recording_path: ""  # Nonempty: save .rrd instead of connecting to Viewer.
+  blueprint_path: "msfslam.rbl"  # Native Rerun layout; no Python process needed.
+  queue_capacity: 32
+  queue_bytes: 262144
+  trajectory_points: 2000
+  image_hz: 5.0
+  image_max_width: 960
+  image_jpeg_quality: 80
+  map_hz: 2.0  # 全局/局部地图只更新变化的静态块；0 关闭。
+  map_voxel_size_m: 0.3  # 仅显示降采样，不影响滤波地图。
+  gnss_hz: 5.0
+  lidar_hz: 5.0
+  lidar_max_points: 20000
+  media_frame_bytes: 33554432  # Per-stream pending raw frame limit; latest only.
+
+# Standard deviation of the averaged rear-wheel speed observation, in m/s.
+# Placeholder: calibrate for the actual vehicle; this is not per-wheel noise.
+wheel_speed_std_dev: 0.1
+
+# Sensor -> IMU: p_imu = rotation * p_sensor + translation.
+# rotation: 3x3 matrix, one row per YAML list.
+# translation: [x, y, z] in meters, sensor origin expressed in the IMU frame.
+# Official calibration section 1.6: avia -> avia_imu is identity rotation with
+# t = [0.04165, 0.02326, -0.0284]. Compose this with sections 1.3 and 1.7.
+extrinsics:
+  gnss_to_imu:
+    # GNSS antenna phase-center position in the IMU frame (lever arm).
+    # For position-only GNSS, keep rotation as identity.
+    rotation:
+      - [1.0, 0.0, 0.0]
+      - [0.0, 1.0, 0.0]
+      - [0.0, 0.0, 1.0]
+    # [-0.358, 0.086, 0.429] + t_avia_to_avia_imu.
+    translation: [-0.31635, 0.10926, 0.4006]
+  camera_to_imu:
+    rotation:
+      - [0.0210767, -0.0038717, 0.9997703]
+      - [-0.9993969, 0.0275209, 0.0211754]
+      - [-0.0275965, -0.9996137, -0.0032894]
+    # Camera -> avia translation + t_avia_to_avia_imu.
+    translation: [-0.11989853, 0.03521102, 0.06204823]
+  lidar_to_imu:
+    rotation:
+      - [1.0, 0.0, 0.0]
+      - [0.0, 1.0, 0.0]
+      - [0.0, 0.0, 1.0]
+    translation: [0.04165, 0.02326, -0.0284]

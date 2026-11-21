@@ -1,0 +1,113 @@
+# NavINST Indoor01. Calibration setup 1, PwrPak7 EPSON (RFU: X right, Y forward, Z up).
+# Sources: https://navinst.github.io/platform/ and downloaded setup_tf_1.launch.
+# Native calibration values map sensor -> raw RFU IMU; algorithm uses FLU after composition.
+# This sequence has no GNSS. It remains uninitialized until a GNSS source is supplied.
+schema_version: 1
+gnss_initialization:
+  min_speed_mps: 1.0  # Forward motion required to determine yaw from ENU velocity.
+  max_angular_speed_rad_s: 0.35
+  position_std_m: [3.0, 3.0, 5.0]  # Fallback 1-sigma priors, NOT receiver accuracy.
+  velocity_std_mps: [0.5, 0.5, 0.5]
+  roll_pitch_std_rad: 0.1  # Start level with uncertainty; no static DR calibration.
+  gyro_bias_std: 0.001
+  accel_bias_std: 0.1
+  allowed_statuses: [SINGLE, PSRDIFF, PPP, RTK_FLOAT, RTK_INTEGER, OK, GOOD]
+  max_position_std_m: [5.0, 5.0, 10.0]
+  max_velocity_std_mps: [1.0, 1.0, 1.0]
+  max_heading_std_deg: 10.0
+  min_satellites: 6
+  min_good_samples: 5
+  min_good_duration_s: 0.5
+  max_gnss_gap_s: 1.0
+  max_imu_time_offset_s: 0.02
+# Position aiding is independent of GNSS initialization. Disable only for A/B checks.
+gnss_position:
+  enabled: true
+  # ENU 1-sigma floors/fallbacks in meters; tuning values, not calibrated specs.
+  single_std_floor_m: [1.0, 1.0, 2.0]
+  differential_std_floor_m: [1.0, 1.0, 2.0]
+  float_std_floor_m: [0.3, 0.3, 0.6]
+  fixed_std_floor_m: [0.03, 0.03, 0.06]
+  innovation_gate: 5.0  # sqrt(NIS) for the complete 3D position observation.
+imu_noise:
+  # EPSON gyro ARW 0.1 deg/sqrt(h); accel density not supplied.
+  gyro: 0.00002908882086657216
+  accel: 0.0  # Uncalibrated; do not reuse the KVH noise density.
+  gyro_bias: 0.0  # Random-walk densities not supplied; not bias stability.
+  accel_bias: 0.0
+imu_acceleration_scale: 1.0  # /novatel/imu is already SI; Livox HAP IMU needs 9.8 instead.
+topics:
+  imu: "/novatel/imu"
+  odom: "/obd2/speed"
+  image: "/oak/image_raw_color/compressed"
+  lidar: "/velodyne/lidar/points"
+  gnss: ""
+  reference: "/LMR/filtered/pose_with_euler"
+wheel_format: "navinst_obd"
+wheel_speed_axis: [1.0, 0.0, 0.0]  # Algorithm body: forward, left, up.
+wheel_speed_unsigned: true  # OBD reports speed magnitude, cannot resolve reverse direction.
+wheel_speed_std_dev: 0.3  # Initial tuning value: quantization is 1 km/h; not a calibrated estimate.
+# Soft ground-vehicle constraints in FLU; world Z remains free on slopes.
+# Roof-IMU/axle lever-arm and suspension motion are approximated by these sigmas.
+vehicle_constraints:
+  enabled: true
+  lateral_velocity_std: 0.2  # m/s, not a calibrated sensor noise
+  vertical_velocity_std: 0.2 # m/s
+
+enable_image: true
+enable_lidar: true
+enable_gnss: false
+image_compressed: true
+lidar_time_field: "time"  # VLP-16 signed seconds relative to header stamp (mostly negative).
+lidar_time_scale: 1.0
+point_cloud_preprocess:
+  window_enabled: true
+  duration_ms: 100.0
+  max_wait_ms: 200.0
+  reorder_margin_ms: 1.0  # 相邻消息采样时间交叠的容许裕量。
+  voxel_size_m: 0.0      # 默认关闭降采样；例如设为 0.1 表示 10 cm 体素。
+gnss_format: "navinst_gps_fix"
+# Actual NovAtel INS-aided driver uses atan2(north,east), verified on this bag.
+gnss_track_from_east: true
+gnss_time_offset_s: 0.0  # Use supplied synchronized ROS headers, not embedded GPS week/TOW.
+recording:
+  enabled: false
+  directory: "../output"  # 相对配置文件；每次运行/重新初始化独立保存。
+  map_voxel_size_m: 0.3  # 保存全局 PCD 的体素边长，与显示独立。
+visualization:
+  enabled: true
+  url: "rerun+http://127.0.0.1:9876/proxy"
+  recording_path: ""
+  blueprint_path: "navinst.rbl"
+  queue_capacity: 32
+  queue_bytes: 262144
+  trajectory_points: 2000
+  image_hz: 5.0
+  image_max_width: 960
+  image_jpeg_quality: 80
+  map_hz: 2.0  # 全局/局部地图只更新变化的静态块；0 关闭。
+  map_voxel_size_m: 0.3  # 仅显示降采样，不影响滤波地图。
+  gnss_hz: 5.0
+  lidar_hz: 5.0
+  lidar_max_points: 20000
+  media_frame_bytes: 33554432  # Per-stream pending raw frame limit; latest only.
+# Calibrations below remain in the ORIGINAL manufacturer's RFU IMU frame.
+# The loader composes imu_to_body once into all SDK extrinsics, including INS.
+extrinsics:
+  imu_to_body:
+    rotation: [[0,1,0],[-1,0,0],[0,0,1]]  # (right,forward,up) -> (forward,left,up)
+    translation: [0.0, 0.0, 0.0]
+  gnss_to_imu:
+    rotation: [[1,0,0],[0,1,0],[0,0,1]]
+    translation: [-0.278, -0.277, 0.115]
+  camera_to_imu:
+    rotation: [[1,0,0],[0,0,1],[0,-1,0]]
+    translation: [-0.278, 0.375263, 0.0194]
+  lidar_to_imu:
+    rotation: [[0,-1,0],[1,0,0],[0,0,1]]
+    translation: [-0.278, 0.011, 0.23441]
+  reference_to_imu:
+    # LMR solution is at the indoor selected IMU frame.
+    # Sensor transforms above are T_kvh_epson^-1 * T_kvh_sensor, not KVH lever arms.
+    rotation: [[1,0,0],[0,1,0],[0,0,1]]
+    translation: [0.0, 0.0, 0.0]

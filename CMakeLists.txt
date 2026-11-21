@@ -1,102 +1,54 @@
-cmake_minimum_required(VERSION 3.0.2)
-project(slam_hub)
-
-# 开启 compile_commands.json 生成，便于 clangd 支持
+cmake_minimum_required(VERSION 3.22)
+project(msfslam LANGUAGES C CXX)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-## 设置 C++ 标准与 slam_sdk 一致
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
-
-## 依赖包
-find_package(catkin REQUIRED COMPONENTS
-  roscpp
-  sensor_msgs
-  std_msgs
-  nav_msgs
-  message_filters
-  message_generation
-)
-
-## 自定义的消息类型
-add_message_files(
-  FILES
-  can.msg
-)
-
-generate_messages(
-  DEPENDENCIES
-  std_msgs
-)
-
-
-## 查找 slam_sdk 需要的依赖库
-find_package(Eigen3 REQUIRED)
-
-## 设置 slam_sdk 路径
-set(SLAM_SDK_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../slam_sdk)
-
-## 查找 slam_sdk 的动态库 - 库文件生成在 slam_hub/libs 目录下
-set(SLAM_SDK_LIB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/libs)
-
-# 检查库文件是否存在
-if(NOT EXISTS "${SLAM_SDK_LIB_DIR}/libslam_core.so" OR 
-   NOT EXISTS "${SLAM_SDK_LIB_DIR}/libcommon.so" OR 
-   NOT EXISTS "${SLAM_SDK_LIB_DIR}/libproto_lib.so")
-  message(FATAL_ERROR "slam_sdk libraries not found. Please build slam_sdk first")
+# 保留 -O2 和调试行号；完整局部变量调试信息可按需开启。
+option(MSFSLAM_FULL_DEBUG_INFO "Keep full debug information in RelWithDebInfo" OFF)
+if(NOT MSFSLAM_FULL_DEBUG_INFO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options($<$<CONFIG:RelWithDebInfo>:-g1>)
+endif()
+find_program(MSFSLAM_CCACHE ccache)
+if(MSFSLAM_CCACHE)
+  if(NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${MSFSLAM_CCACHE}")
+  endif()
+  if(NOT CMAKE_C_COMPILER_LAUNCHER)
+    set(CMAKE_C_COMPILER_LAUNCHER "${MSFSLAM_CCACHE}")
+  endif()
 endif()
 
+find_package(ament_cmake REQUIRED)
+find_package(ament_index_cpp REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/GnssPvt.msg" "msg/ObdSpeed.msg" "msg/WheelEncoder.msg" "msg/NavinstGpsFix.msg"
+  "msg/NavinstReference.msg" DEPENDENCIES std_msgs)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
+add_subdirectory(third_party)
+add_subdirectory(src/sdk)
 
-## 包定义
-catkin_package(
-  INCLUDE_DIRS include
-  LIBRARIES slam_hub
-  CATKIN_DEPENDS roscpp sensor_msgs std_msgs nav_msgs message_filters message_runtime
-  DEPENDS EIGEN3
-)
+# Add new hub source files here.
+add_executable(msf_node src/main.cpp src/msf_node.cpp)
+target_compile_features(msf_node PRIVATE cxx_std_17)
+target_include_directories(msf_node PRIVATE include)
+ament_target_dependencies(msf_node rclcpp ament_index_cpp sensor_msgs nav_msgs)
+rosidl_get_typesupport_target(pvt_typesupport ${PROJECT_NAME} rosidl_typesupport_cpp)
+target_link_libraries(msf_node msf_core opencv_imgcodecs opencv_imgproc "${pvt_typesupport}")
 
-## 头文件路径
-include_directories(
-  include
-  ${catkin_INCLUDE_DIRS}
-  ${SLAM_SDK_DIR}
-  ${EIGEN3_INCLUDE_DIR}
-)
+if(MSFSLAM_BUILD_ALGORITHM_CHECKS)
+  add_executable(msf_lio_replay scripts/dev/checks/lio_replay.cpp)
+  target_include_directories(msf_lio_replay PRIVATE include)
+  ament_target_dependencies(msf_lio_replay rclcpp sensor_msgs nav_msgs)
+  target_link_libraries(msf_lio_replay msf_core opencv_imgcodecs opencv_imgproc "${pvt_typesupport}")
+endif()
 
-## 编译 slam_hub 库
-add_library(slam_hub
-  src/slam_hub.cpp
-)
-
-## 编译主节点
-add_executable(localization_node
-  src/localization_node.cpp
-)
-
-## 设置运行时动态库路径
-set_target_properties(slam_hub PROPERTIES
-  INSTALL_RPATH "${SLAM_SDK_LIB_DIR}"
-  BUILD_WITH_INSTALL_RPATH TRUE
-)
-
-set_target_properties(localization_node PROPERTIES
-  INSTALL_RPATH "${SLAM_SDK_LIB_DIR}"
-  BUILD_WITH_INSTALL_RPATH TRUE
-)
-
-## 链接库 - 注意链接顺序很重要
-target_link_libraries(slam_hub
-  ${catkin_LIBRARIES}
-  ${SLAM_SDK_LIB_DIR}/libcommon.so
-  ${SLAM_SDK_LIB_DIR}/libproto_lib.so
-  ${SLAM_SDK_LIB_DIR}/libslam_core.so
-)
-
-target_link_libraries(localization_node
-  slam_hub
-  ${SLAM_SDK_LIB_DIR}/libcommon.so
-  ${SLAM_SDK_LIB_DIR}/libproto_lib.so
-  ${SLAM_SDK_LIB_DIR}/libslam_core.so
-  ${catkin_LIBRARIES}
-)
+install(TARGETS msf_core LIBRARY DESTINATION lib)
+install(TARGETS msf_node DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME}
+  PATTERN "__pycache__" EXCLUDE PATTERN "*.pyc" EXCLUDE)
+ament_export_dependencies(rosidl_default_runtime)
+ament_package()

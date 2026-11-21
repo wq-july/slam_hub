@@ -1,0 +1,48 @@
+{
+  "dataset": "NavINST Urban01, first 810 seconds",
+  "configuration": "Rerun RRD file output and offline recording enabled, map_hz=2. Camera/lidar raw media output disabled by replay harness.",
+  "real_network_or_viewer_tested": false,
+  "pose_comparison_against_previous_stationary_enabled_run": {
+    "common_pose_samples": 178663,
+    "old_pose_samples": 178663,
+    "new_pose_samples": 178663,
+    "position_difference_max_m": 0.0,
+    "yaw_difference_max_deg": 0.0,
+    "yaw_difference_rms_deg": 0.0
+  },
+  "last_periodic_visualizer_log": {
+    "batches": 87087,
+    "map_geometry_writes": 168306,
+    "flush_timeouts": 0,
+    "retrying": 0,
+    "dropped": 0
+  },
+  "rrd_file_bytes": 860997204,
+  "outputs": {
+    "poses": 178663,
+    "paired_truth": 178663,
+    "global_points": 1328988,
+    "submaps": 153,
+    "local_points": 1907331,
+    "reconstructed_voxels": 1328988,
+    "diagnostics": 30513,
+    "fixed_imu_antenna_distance_m": 0.3048671841966597,
+    "antenna_residual_3d_rms_m": 0.40363756822227514,
+    "antenna_xy_rms_m": 0.39794435074703993,
+    "all_points_finite": true
+  },
+  "submap_reconstruction": "Exact equality of voxel keys after transforming every saved local submap by its final ENU anchor and merging with the configured 0.3m global voxel grid.",
+  "checks": {
+    "multi_submap_yaw_agreement": "PASS: 50 common rigid corrections, two active submaps, historical optimization and window advance; local points find global correspondences within 1mm.",
+    "transform_only_updates": "PASS: 10 geometry-preserving pose updates do not write additional point batches.",
+    "temporary_flush_timeout": "PASS: deterministic C API timeout injection with real RRD encoding, output thread remains alive for >5s outage, periodic sink reset is exercised, static refresh and clear/reinsert after recovery.",
+    "lio_initialization_and_replay": "PASS",
+    "complete_trajectory_and_static_map_recording": "PASS"
+  },
+  "limitations": [
+    "Actual cause of the user Viewer freeze still requires its logs; transient SDK flush failure was a confirmed permanent-disable code path, not a confirmed field diagnosis.",
+    "RRD file size is not a Viewer RAM usage measurement.",
+    "No image encoding or real network/Viewer rendering load in the 810s replay.",
+    "Global historical backend remains loosely coupled without loop closure."
+  ]
+}

@@ -1,0 +1,11 @@
+find_package(Threads REQUIRED)
+add_library(msf_visualizer STATIC visualizer.cpp ../../map/display_map.cpp)
+set_target_properties(msf_visualizer PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_features(msf_visualizer PUBLIC cxx_std_17)
+target_include_directories(msf_visualizer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
+target_link_libraries(msf_visualizer PUBLIC Eigen3::Eigen opencv_core pcl_common
+  PRIVATE glog::glog Threads::Threads opencv_imgproc opencv_imgcodecs)
+target_compile_definitions(msf_visualizer PRIVATE MSFSLAM_WITH_RERUN=$<BOOL:${MSFSLAM_WITH_RERUN}>)
+if(MSFSLAM_WITH_RERUN)
+  target_link_libraries(msf_visualizer PRIVATE rerun_sdk)
+endif()

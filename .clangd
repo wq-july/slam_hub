@@ -1,0 +1,7 @@
+CompileFlags:
+  CompilationDatabase: build
+  Add:
+    - -I
+    - src/sdk
+Index:
+  Background: Build

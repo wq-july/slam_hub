@@ -1,0 +1,185 @@
+{
+  "dataset": "NavINST Urban01, first 810 seconds",
+  "comparison": "Identical scale-only filter and keyframe/submap mapping; stationary.enabled off versus on",
+  "source_counts": {
+    "imu": 161996,
+    "pointcloud": 8031,
+    "gnss": 37267,
+    "wheel": 13501,
+    "image_timestamps": 24304
+  },
+  "real_wheel_pulses_available": false,
+  "position_change_definition": "Norm of difference between mean positions in final and initial 2 seconds of each interval; not ground-truth error",
+  "yaw_definition": "Wrapped estimated yaw minus interpolated reference INS ENU yaw, over available state trace",
+  "counter_scope": "gnss_accepted, gnss_rejected, zupt_accepted, keyframes, submaps in off/on are last periodic log counts; outputs are full saved session counts",
+  "limitations": [
+    "Some stationary intervals retain or increase absolute GNSS position corrections. Zero velocity does not hard lock position.",
+    "Wheel pulse path is validated by detector and ROS adapter tests, not by this dataset.",
+    "Map backend is loosely coupled; no loop closure or full historical navigation/map joint optimization."
+  ],
+  "comparison_metrics": {
+    "off": {
+      "last_seconds": 809.9235372543335,
+      "samples": 6576,
+      "yaw_rms_deg": 0.3792058951498229,
+      "yaw_last_deg": 0.015303910487830308,
+      "scale_last": 0.9930487500095413,
+      "gnss_accepted": 30404,
+      "gnss_rejected": 0,
+      "zupt_accepted": 0,
+      "keyframes": 1635,
+      "submaps": 152,
+      "stops": [
+        {
+          "start_s": 200,
+          "end_s": 218,
+          "position_change_xy_m": 0.374966486607285,
+          "position_change_3d_m": 0.4317073827356768,
+          "speed_rms_mps": 0.03645822507805405,
+          "stationary_fraction": 0.0,
+          "keyframes_added_between_reports": 0
+        },
+        {
+          "start_s": 271,
+          "end_s": 283,
+          "position_change_xy_m": 0.4593075659632448,
+          "position_change_3d_m": 0.4779501470270768,
+          "speed_rms_mps": 0.02654119621679749,
+          "stationary_fraction": 0.0,
+          "keyframes_added_between_reports": 0
+        },
+        {
+          "start_s": 395,
+          "end_s": 423,
+          "position_change_xy_m": 0.334398728769942,
+          "position_change_3d_m": 0.6396139257785339,
+          "speed_rms_mps": 0.0836543769640651,
+          "stationary_fraction": 0.0,
+          "keyframes_added_between_reports": 0
+        },
+        {
+          "start_s": 500,
+          "end_s": 528,
+          "position_change_xy_m": 0.017631173342953832,
+          "position_change_3d_m": 0.02845577989101015,
+          "speed_rms_mps": 0.07514354927888908,
+          "stationary_fraction": 0.0,
+          "keyframes_added_between_reports": 0
+        },
+        {
+          "start_s": 552,
+          "end_s": 571,
+          "position_change_xy_m": 0.03295785229161064,
+          "position_change_3d_m": 0.04226788355394825,
+          "speed_rms_mps": 0.3799034482430307,
+          "stationary_fraction": 0.0,
+          "keyframes_added_between_reports": 0
+        },
+        {
+          "start_s": 588,
+          "end_s": 593,
+          "position_change_xy_m": 0.02479326289734942,
+          "position_change_3d_m": 0.046697633779641805,
+          "speed_rms_mps": 0.13153152284253267,
+          "stationary_fraction": 0.0
+        },
+        {
+          "start_s": 761,
+          "end_s": 765,
+          "position_change_xy_m": 0.04437315329511697,
+          "position_change_3d_m": 0.04697285395313223,
+          "speed_rms_mps": 0.05077626775130042,
+          "stationary_fraction": 0.0
+        }
+      ]
+    },
+    "on": {
+      "last_seconds": 809.9235372543335,
+      "samples": 6576,
+      "yaw_rms_deg": 0.3814887019575793,
+      "yaw_last_deg": 0.01954892680271314,
+      "scale_last": 0.9928605827081262,
+      "gnss_accepted": 30404,
+      "gnss_rejected": 0,
+      "zupt_accepted": 1315,
+      "keyframes": 1635,
+      "submaps": 153,
+      "stops": [
+        {
+          "start_s": 200,
+          "end_s": 218,
+          "position_change_xy_m": 0.04797398913643325,
+          "position_change_3d_m": 0.04808221179012949,
+          "speed_rms_mps": 0.00488988666481822,
+          "stationary_fraction": 1.0,
+          "keyframes_added_between_reports": 0
+        },
+        {
+          "start_s": 271,
+          "end_s": 283,
+          "position_change_xy_m": 0.024069684364847518,
+          "position_change_3d_m": 0.024177667084962707,
+          "speed_rms_mps": 0.003458708524929132,
+          "stationary_fraction": 1.0,
+          "keyframes_added_between_reports": 0
+        },
+        {
+          "start_s": 395,
+          "end_s": 423,
+          "position_change_xy_m": 0.30625029082415967,
+          "position_change_3d_m": 0.648623995850343,
+          "speed_rms_mps": 0.009744273405326718,
+          "stationary_fraction": 0.9061371841155235,
+          "keyframes_added_between_reports": 0
+        },
+        {
+          "start_s": 500,
+          "end_s": 528,
+          "position_change_xy_m": 0.12858921351720734,
+          "position_change_3d_m": 0.13417817077084515,
+          "speed_rms_mps": 0.00881226206209183,
+          "stationary_fraction": 0.9783393501805054,
+          "keyframes_added_between_reports": 0
+        },
+        {
+          "start_s": 552,
+          "end_s": 571,
+          "position_change_xy_m": 0.06487308746616884,
+          "position_change_3d_m": 0.07164751994314812,
+          "speed_rms_mps": 0.07241155964162752,
+          "stationary_fraction": 0.6031746031746031,
+          "keyframes_added_between_reports": 0
+        },
+        {
+          "start_s": 588,
+          "end_s": 593,
+          "position_change_xy_m": 0.018960413930192013,
+          "position_change_3d_m": 0.018961326145519965,
+          "speed_rms_mps": 0.014446285966989431,
+          "stationary_fraction": 1.0
+        },
+        {
+          "start_s": 761,
+          "end_s": 765,
+          "position_change_xy_m": 0.011057165812381947,
+          "position_change_3d_m": 0.011174015621267191,
+          "speed_rms_mps": 0.00694900061458491,
+          "stationary_fraction": 1.0
+        }
+      ]
+    }
+  },
+  "saved_outputs": {
+    "poses": 178663,
+    "paired_truth": 178663,
+    "global_points": 1333143,
+    "submaps": 153,
+    "local_points": 1907331,
+    "reconstructed_voxels": 1333143,
+    "diagnostics": 30513,
+    "fixed_imu_antenna_distance_m": 0.3048671841966597,
+    "antenna_residual_3d_rms_m": 0.40363756822227514,
+    "antenna_xy_rms_m": 0.39794435074703993,
+    "all_points_finite": true
+  }
+}
