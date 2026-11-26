@@ -1,6 +1,7 @@
 #pragma once
 
-#include "modules/initialization/initializer.hpp"
+#include "modules/initialization/initialization.hpp"
+#include "modules/imu/stationary_detector.hpp"
 
 namespace SLAM::Localization {
 
@@ -9,40 +10,50 @@ class InitializationReplay {
  public:
   explicit InitializationReplay(const LocalizationConfig& config)
       : observations_(1000, Observation::UpdatePriority),
-        graph_observations_(20'000),
-        gnss_(config, observations_, &graph_observations_, &imus_),
+        gnss_(config, observations_, &imus_),
         map_(config),
-        lidar_(config, observations_, &graph_observations_),
-        initializer_(config, imus_, gnss_, &lidar_, observations_, &map_,
-                     graph_observations_) {}
+        lidar_(config, observations_),
+        initializer_(config) {
+    initializer_.SetInputs(imus_, gnss_, observations_);
+    initializer_.SetFilter(filter_);
+    initializer_.SetLidarWorker(lidar_);
+    initializer_.SetMapWorker(map_);
+  }
 
-  void SetImu(const Imu& imu) { imus_.Push(imu); }
-  void SetGnss(const Gnss& fix) { gnss_.SetGnss(fix, imus_.Latest()); }
+  void SetImu(const Imu& imu) { imus_.Push(imu.meas_ts_ns, imu); }
+  void SetGnss(const Gnss& fix) { gnss_.SetGnss(fix, imus_.LatestTime()); }
   void SetPointCloud(std::shared_ptr<const PointCloud> cloud) {
     lidar_.SetPointCloud(std::move(cloud));
   }
   auto BootstrapState() const { return initializer_.BootstrapState(); }
   auto stage() const { return initializer_.stage(); }
   bool IsInitialized() const { return initializer_.IsInitialized(); }
-  std::optional<InitializationResult> Process() {
-    gnss_.Advance(imus_.Latest());
-    if (auto result = initializer_.Process()) return result;
+  const auto& states() const { return states_; }
+  const SensorState& state() const { return filter_.state(); }
+  auto StateAt(uint64_t time) const { return filter_.StateAt(time); }
+  bool Process() {
+    if (!StationaryDetector::GetInstance().Ready()) return false;
+    gnss_.Advance(imus_.LatestTime());
     for (;;) {
-      if (!lidar_.AdvanceInitialization(imus_, gnss_.MotionSince()))
-        return {};
+      initializer_.Process();
+      uint64_t graph_end, map_generation;
+      if (initializer_.TakeResult(graph_end, map_generation, &states_))
+        return true;
+      if (!lidar_.AdvanceInitialization(imus_))
+        return false;
       lidar_.Flush();
-      if (auto result = initializer_.Process()) return result;
     }
   }
 
  private:
-  ImuHistory imus_;
-  TimestampQueue<Observation> observations_;
-  TimestampQueue<Observation> graph_observations_;
+  TimeBuffer<Imu, std::deque> imus_{100'000};
+  TimeBuffer<Observation, std::multimap> observations_;
   GnssProcessor gnss_;
   MapWorker map_;
   LidarWorker lidar_;
-  Initializer initializer_;
+  Filter filter_;
+  Initialization initializer_;
+  std::vector<SensorState> states_;
 };
 
 }  // namespace SLAM::Localization

@@ -6,10 +6,10 @@ gravity:
   use_geodetic: true  # 按 GNSS 纬度/高度计算正常重力，整条惯性链路共用。
   magnitude_mps2: 9.80665  # 地理位置尚不可用时的回退值。
 lio:
+  enable_initialization_optimization: false  # 使用 GNSS 位置差分在 ENU 滤波中收敛航向。
   static_duration_s: 5.0
   static_accel_std_limit: 0.25  # 三轴标准差合成范数；本包首 5 秒实测约 0.20 m/s²。
-  window_duration_s: 30.0  # 覆盖 Urban01 起步时的两段转向。
-  max_keyframes: 96
+  window_duration_s: 1.0
   keyframe_interval_s: 0.125
   redeskew_each_iteration: false  # 是否在每轮外层迭代重新去畸变。
   structural_gravity_enabled: true
@@ -31,12 +31,8 @@ lio:
   gyro_walk_floor: 0.0000001  # 零偏随机游走密度，rad/s/√s；调参值，非零偏稳定性规格。
   accel_walk_floor: 0.001
 gnss_initialization:
-  # 可选的已知停车天线坐标，用于静止 GNSS 偏置诊断。
-  # static_reference_lla: [longitude_deg, latitude_deg, height_m]
-  # static_reference_height_is_ellipsoidal: false
-  min_speed_mps: 5.0  # 合格前进运动段的水平速度门限；用于航向种子。
-  heading_duration_s: 1.0
-  max_angular_speed_rad_s: 0.05  # 约 2.9°/s；避免转弯时把运动方向直接当作车头方向。
+  heading_min_speed_mps: 5.0
+  heading_max_angular_speed_rad_s: 0.05
   position_std_m: [0.5, 0.5, 1.0]  # Fallback 1-sigma priors, NOT receiver accuracy.
   velocity_std_mps: [0.5, 0.5, 0.5]
   roll_pitch_std_rad: 0.025  # Start level with uncertainty; no static DR calibration.
@@ -50,7 +46,6 @@ gnss_initialization:
   min_good_samples: 5
   min_good_duration_s: 0.5
   max_gnss_gap_s: 1.0
-  max_imu_time_offset_s: 0.02  # GNSS 超前最新 IMU 时允许的位置时间对齐范围
 # Position aiding is independent of GNSS initialization. Disable only for A/B checks.
 gnss_position:
   enabled: true
@@ -105,6 +100,9 @@ mapping:
   submap_voxel_size_m: 0.2
   graph_period_s: 5.0
   gnss_period_s: 1.0
+  loop_closure_enabled: true
+  loop_search_radius_m: 10.0
+  loop_min_time_s: 30.0
 vehicle_constraints:
   enabled: true
   lateral_velocity_std: 0.2  # m/s, not a calibrated sensor noise
@@ -128,6 +126,7 @@ gnss_track_from_east: true
 gnss_time_offset_s: 0.0  # Use supplied synchronized ROS headers, not embedded GPS week/TOW.
 recording:
   enabled: true
+  refine_map_on_exit: true  # 正常退出后保存在线地图并精修全局子图。
   directory: "../output"  # 相对配置文件；每次运行/重新初始化独立保存。
   map_voxel_size_m: 0.3  # 保存全局 PCD 的体素边长，与显示独立。
 visualization:

@@ -22,7 +22,7 @@ LocSystem::LocSystem(const LocalizationConfig& config)
                                                reference_projection_)),
       recorder_(std::make_shared<ResultRecorder>(config.recording,
                                                  reference_projection_)),
-      observation_queue_(std::make_shared<TimestampQueue<Observation>>(
+      observation_queue_(std::make_shared<TimeBuffer<Observation, std::multimap>>(
           1000, Observation::UpdatePriority)),
       loc_frontend_(std::make_unique<LocFrontEnd>(observation_queue_,
                                                   visualizer_, recorder_)) {

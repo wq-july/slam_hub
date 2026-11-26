@@ -31,15 +31,15 @@ void StaticLidarCalibration::Add(std::shared_ptr<const PointCloud> cloud) {
   const auto statistics = StationaryDetector::GetInstance().LastStationaryStatistics();
   if (statistics) {
     if (auto measurement = StructuralGravity(config_).Estimate(
-            frame->points, statistics->samples.acc.normalized())) {
+            frame->points, statistics->samples.Mean().head<3>().normalized())) {
       if (!gravity_measurements_.empty() &&
           measurement->up.dot(gravity_measurements_.back().up) < .9986295347545738)
         gravity_measurements_.clear();  // 连续帧方向相差超过 3°，重新确认。
       gravity_measurements_.push_back(*measurement);
       if (gravity_measurements_.size() > 3) gravity_measurements_.pop_front();
       if (gravity_measurements_.size() == 3 &&
-          (!gravity_directions_.count ||
-           measurement->up.dot(gravity_directions_.mean.normalized()) > .9986295347545738)) {
+          (!gravity_directions_.Count() ||
+           measurement->up.dot(gravity_directions_.Mean().normalized()) > .9986295347545738)) {
         gravity_directions_.Add(measurement->up);
         gravity_estimate_ = *measurement;
         gravity_timestamp_ = frame->timestamp;
@@ -75,15 +75,13 @@ void StaticLidarCalibration::Add(std::shared_ptr<const PointCloud> cloud) {
 StaticLidarSnapshot StaticLidarCalibration::Snapshot() const {
   StaticLidarSnapshot result;
   result.reference_frames = reference_frames_;
-  result.mean = lidar_pose_.mean;
-  result.variance = lidar_pose_.Variance();
   const auto [position_std, rotation_std] = RegistrationStd();
   result.position_std = position_std;
   result.rotation_std = rotation_std;
   if (gravity_estimate_) {
     result.structural_gravity = gravity_estimate_;
     auto& measurement = *result.structural_gravity;
-    measurement.up = gravity_directions_.mean.normalized();
+    measurement.up = gravity_directions_.Mean().normalized();
     // 同一静止段流式平滑方向；散布保留在协方差中，不按帧数除小。
     const auto basis = measurement.Tangent();
     measurement.covariance = Eigen::Matrix2d::Identity() *
@@ -94,9 +92,9 @@ StaticLidarSnapshot StaticLidarCalibration::Snapshot() const {
   return result;
 }
 std::pair<double, double> StaticLidarCalibration::RegistrationStd() const {
-  if (lidar_pose_.count < 5 || lidar_pose_.count * 5 < lidar_attempts_ * 3)
+  if (lidar_pose_.Count() < 5 || lidar_pose_.Count() * 5 < lidar_attempts_ * 3)
     return {};
-  const auto spread = lidar_pose_.Variance().cwiseSqrt().eval();
+  const auto spread = lidar_pose_.StandardDeviation();
   return {spread.head<3>().maxCoeff(), spread.tail<3>().maxCoeff()};
 }
 void StaticLidarCalibration::Reset() {

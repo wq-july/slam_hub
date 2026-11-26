@@ -4,8 +4,6 @@
 # This sequence has no GNSS. It remains uninitialized until a GNSS source is supplied.
 schema_version: 1
 gnss_initialization:
-  min_speed_mps: 1.0  # Forward motion required to determine yaw from ENU velocity.
-  max_angular_speed_rad_s: 0.35
   position_std_m: [3.0, 3.0, 5.0]  # Fallback 1-sigma priors, NOT receiver accuracy.
   velocity_std_mps: [0.5, 0.5, 0.5]
   roll_pitch_std_rad: 0.1  # Start level with uncertainty; no static DR calibration.
@@ -19,7 +17,6 @@ gnss_initialization:
   min_good_samples: 5
   min_good_duration_s: 0.5
   max_gnss_gap_s: 1.0
-  max_imu_time_offset_s: 0.02
 # Position aiding is independent of GNSS initialization. Disable only for A/B checks.
 gnss_position:
   enabled: true

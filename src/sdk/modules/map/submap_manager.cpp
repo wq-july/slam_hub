@@ -1,8 +1,5 @@
 #include "modules/map/submap_manager.hpp"
 
-#include <ceres/ceres.h>
-#include <glog/logging.h>
-
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -23,7 +20,6 @@ void SubmapManager::Reset() {
   submaps_.clear();
   keyframes_.clear();
   dirty_.clear();
-  optimized_at_ = 0;
   discarded_geometry_ = 0;
   local_window_start_.reset();
 }
@@ -68,7 +64,7 @@ uint64_t SubmapManager::Insert(uint64_t time, const PointCloud::PclCloud& cloud,
                                const Eigen::Isometry3d& pose) {
   if (!keyframes_.empty() && time <= keyframes_.rbegin()->first)
     throw std::invalid_argument("Submap keyframe time must increase");
-  if (submaps_.empty() || submaps_.back().frames >= config_.submap_keyframes ||
+  if (submaps_.empty() || submaps_.back().keyframes->size() >= config_.submap_keyframes ||
       LocalPose(pose).translation().norm() >= config_.submap_distance_m) {
     Submap s;
     s.time = time;
@@ -97,9 +93,12 @@ uint64_t SubmapManager::Insert(uint64_t time, const PointCloud::PclCloud& cloud,
       submap.cells.try_emplace(key, local.x(), local.y(), local.z(),
                                p.intensity);
   }
-  ++submap.frames;
+  if (!submap.keyframes.unique())
+    submap.keyframes = std::make_shared<std::vector<DisplayPose>>(*submap.keyframes);
+  keyframes_.emplace(time, Keyframe{submaps_.size() - 1, submap.keyframes->size()});
+  submap.keyframes->push_back(
+      {time, local_pose.translation(), Eigen::Quaterniond(local_pose.linear())});
   submap.snapshot.reset();
-  keyframes_.emplace(time, Keyframe{submaps_.size() - 1, local_pose});
   dirty_.insert(submaps_.size() - 1);
   return submaps_.size();
 }
@@ -107,7 +106,12 @@ std::optional<Eigen::Isometry3d> SubmapManager::KeyframePose(
     uint64_t time) const {
   auto it = keyframes_.find(time);
   if (it == keyframes_.end()) return {};
-  return submaps_[it->second.submap].anchor * it->second.local;
+  const auto& submap = submaps_[it->second.submap];
+  const auto& pose = (*submap.keyframes)[it->second.index];
+  Eigen::Isometry3d local = Eigen::Isometry3d::Identity();
+  local.linear() = pose.orientation.toRotationMatrix();
+  local.translation() = pose.position;
+  return submap.anchor * local;
 }
 void SubmapManager::ApplyNavigationCorrection(
     const Eigen::Isometry3d& correction) {
@@ -125,11 +129,9 @@ void SubmapManager::AddGnss(uint64_t t, const Eigen::Vector3d& predicted,
   if (submaps_.empty() || !predicted.allFinite() || !measured.allFinite() ||
       !sigma.allFinite() || (sigma.array() <= 0).any())
     return;
-  auto it = std::upper_bound(
-      submaps_.begin(), submaps_.end(), t,
-      [](uint64_t time, const Submap& s) { return time < s.time; });
-  if (it == submaps_.begin()) return;
-  auto& s = *std::prev(it);
+  auto* submap = SubmapAt(t);
+  if (!submap) return;
+  auto& s = *submap;
   if (s.last_fix && (t <= s.last_fix ||
                      t - s.last_fix < uint64_t(config_.gnss_period_s * 1e9)))
     return;
@@ -140,88 +142,51 @@ void SubmapManager::AddGnss(uint64_t t, const Eigen::Vector3d& predicted,
   s.fixes.push_back({s.anchor.inverse() * associated, measured, sigma});
   s.last_fix = t;
 }
-namespace {
-using V4 = Eigen::Matrix<double, 4, 1>;
-Eigen::Isometry3d Shift(const Eigen::Isometry3d& pose, const double* p) {
-  auto out = pose;
-  out.translation() += Eigen::Map<const Eigen::Vector3d>(p);
-  out.linear() =
-      Eigen::AngleAxisd(p[3], Eigen::Vector3d::UnitZ()).toRotationMatrix() *
-      pose.linear();
-  return out;
+SubmapManager::Submap* SubmapManager::SubmapAt(uint64_t time) {
+  const auto it = std::upper_bound(
+      submaps_.begin(), submaps_.end(), time,
+      [](uint64_t stamp, const Submap& submap) { return stamp < submap.time; });
+  return it == submaps_.begin() ? nullptr : &*std::prev(it);
 }
-struct Relative {
-  Eigen::Isometry3d a, b, measurement;
-  double position_std, yaw_std;
-  bool operator()(const double* x, const double* y, double* out) const {
-    const auto delta = Shift(a, x).inverse() * Shift(b, y);
-    Eigen::Map<V4> r(out);
-    r.head<3>() =
-        (delta.translation() - measurement.translation()) / position_std;
-    const auto rotation = measurement.linear().transpose() * delta.linear();
-    r[3] = std::atan2(rotation(1, 0), rotation(0, 0)) / yaw_std;
-    return r.allFinite();
-  }
-};
-struct Absolute {
-  Eigen::Isometry3d seed;
-  Eigen::Vector3d point, measurement, sigma;
-  bool operator()(const double* x, double* out) const {
-    Eigen::Map<Eigen::Vector3d> r(out);
-    r = (Shift(seed, x) * point - measurement).cwiseQuotient(sigma);
-    return r.allFinite();
-  }
-};
-}  // namespace
-bool SubmapManager::Optimize(uint64_t t) {
-  if (submaps_.size() < 2 ||
-      (optimized_at_ &&
-       (t <= optimized_at_ ||
-        t - optimized_at_ < uint64_t(config_.graph_period_s * 1e9))))
-    return false;
-  optimized_at_ = t;
-  std::vector<V4> parameters(submaps_.size(), V4::Zero());
-  ceres::Problem problem;
-  for (auto& x : parameters) problem.AddParameterBlock(x.data(), 4);
-  // 所有仍被局部匹配使用的锚点服从同一前端修正，不能被后端分别旋转。
+
+void SubmapManager::AddLoopFix(LoopGnssFix fix) {
+  if (auto* submap = SubmapAt(fix.time)) submap->loop_fixes.push_back(std::move(fix));
+}
+
+SubmapGraph SubmapManager::GraphSnapshot(uint64_t generation) const {
+  SubmapGraph graph{generation, FirstActiveSubmap(), {}, {}};
+  graph.nodes.reserve(submaps_.size());
+  for (const auto& submap : submaps_)
+    graph.nodes.push_back({submap.anchor, submap.from_previous, submap.fixes,
+                           submap.loop_fixes, submap.snapshot, submap.time,
+                           submap.keyframes});
+  return graph;
+}
+
+bool SubmapManager::ApplyGraph(const SubmapGraphResult& result) {
+  if (result.first_active >= submaps_.size()) return false;
+  const auto unchanged = [&](std::size_t index, const Eigen::Isometry3d& pose) {
+    if (index >= submaps_.size()) return false;
+    const Eigen::Isometry3d change = pose.inverse() * submaps_[index].anchor;
+    return change.translation().norm() <= .10 &&
+           RotationLog(Eigen::Quaterniond(change.linear())).norm() <= .01745;
+  };
+  if (!unchanged(result.first_active, result.boundary)) return false;
+  for (const auto& [index, pose] : result.fixed_loop_nodes)
+    if (!unchanged(index, pose)) return false;
   const auto first_active = FirstActiveSubmap();
-  for (size_t i = first_active; i < parameters.size(); ++i)
-    problem.SetParameterBlockConstant(parameters[i].data());
-  for (size_t i = 1; i < submaps_.size(); ++i)
-    problem.AddResidualBlock(
-        new ceres::NumericDiffCostFunction<Relative, ceres::CENTRAL, 4, 4, 4>(
-            new Relative{submaps_[i - 1].anchor, submaps_[i].anchor,
-                         submaps_[i].from_previous,
-                         config_.relative_position_std_m,
-                         config_.relative_yaw_std_rad}),
-        new ceres::HuberLoss(3), parameters[i - 1].data(),
-        parameters[i].data());
-  for (size_t i = 0; i < submaps_.size(); ++i)
-    for (const auto& fix : submaps_[i].fixes)
-      problem.AddResidualBlock(
-          new ceres::NumericDiffCostFunction<Absolute, ceres::CENTRAL, 3, 4>(
-              new Absolute{submaps_[i].anchor, fix.local, fix.measurement,
-                           fix.sigma}),
-          new ceres::HuberLoss(3), parameters[i].data());
-  ceres::Solver::Options options;
-  options.max_num_iterations = 15;
-  options.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
-  options.sparse_linear_algebra_library_type = ceres::EIGEN_SPARSE;
-  options.num_threads = 1;
-  ceres::Solver::Summary summary;
-  ceres::Solve(options, &problem, &summary);
-  if (!summary.IsSolutionUsable()) return false;
-  for (const auto& value : parameters)
-    if (!value.allFinite()) return false;
-  bool changed = false;
-  for (size_t i = 0; i < first_active; ++i) {
-    if (parameters[i].norm() < 1e-5) continue;
-    submaps_[i].anchor = Shift(submaps_[i].anchor, parameters[i].data());
-    dirty_.insert(i);
-    changed = true;
+  // 校验整个结果后一次提交，旧快照不能覆盖新优化或活动地图。
+  for (const auto& anchor : result.anchors)
+    if (anchor.index >= first_active || !anchor.after.matrix().allFinite() ||
+        !submaps_[anchor.index].anchor.matrix().isApprox(anchor.before.matrix(), 1e-10))
+      return false;
+  for (const auto& anchor : result.anchors) {
+    submaps_[anchor.index].anchor = anchor.after;
+    dirty_.insert(anchor.index);
   }
-  return changed;
+  return !result.anchors.empty();
 }
+
 std::vector<SubmapUpdate> SubmapManager::TakeChanges() {
   std::vector<SubmapUpdate> result;
   for (auto i : dirty_) {
@@ -232,7 +197,7 @@ std::vector<SubmapUpdate> SubmapManager::TakeChanges() {
       for (const auto& [key, p] : s.cells) cloud->push_back(p);
       s.snapshot = std::move(cloud);
     }
-    result.push_back({i + 1, s.time, s.anchor, s.snapshot});
+    result.push_back({i + 1, s.time, s.anchor, s.snapshot, s.keyframes});
   }
   dirty_.clear();
   return result;

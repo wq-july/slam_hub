@@ -553,12 +553,14 @@ struct Visualizer::Impl {
   MapChunks drawn_global_map, drawn_local_map;
   struct DrawnSubmap {
     std::shared_ptr<const PointCloud::PclCloud> geometry;
+    std::shared_ptr<const std::vector<DisplayPose>> keyframes;
     Eigen::Isometry3d anchor = Eigen::Isometry3d::Identity();
     MapChunks chunks;
   };
   std::map<uint64_t, DrawnSubmap> drawn_submaps;
   std::optional<MapTask> drawn_local;
   std::map<std::string, PendingStaticMapEntity> pending_static_map;
+  std::set<uint64_t> pending_submap_trajectories;
   bool pending_static_map_clear = false;
 
   static std::string MapPath(const DisplayMapKey& key, bool global,
@@ -663,6 +665,21 @@ struct Visualizer::Impl {
       DrawGeometry(rec, *map.points);
     drawn_local = map;
   }
+  void DrawSubmapTrajectory(const rerun::RecordingStream& rec, uint64_t id,
+                            const std::vector<DisplayPose>* keyframes) {
+    std::vector<rerun::LineStrip3D> strips;
+    if (keyframes && keyframes->size() > 1) {
+      std::vector<rerun::Vec3D> points;
+      points.reserve(keyframes->size());
+      for (const auto& pose : *keyframes) points.push_back(Vec(pose.position));
+      strips.emplace_back(std::move(points));
+    }
+    rec.try_log_static("world/estimate/map/global/submap_" + std::to_string(id) +
+                           "/trajectory",
+                       rerun::LineStrips3D(std::move(strips))
+                           .with_colors(rerun::Rgba32{110, 220, 115}))
+        .throw_on_failure();
+  }
   void DrawSubmap(const rerun::RecordingStream& rec,
                   const SubmapUpdate& update) {
     auto& old = drawn_submaps[update.id];
@@ -675,7 +692,12 @@ struct Visualizer::Impl {
     }
     if (old.geometry != update.points)
       DrawGeometry(rec, *update.points, true, update.id);
+    if (old.keyframes != update.keyframes) {
+      DrawSubmapTrajectory(rec, update.id, update.keyframes.get());
+      pending_submap_trajectories.insert(update.id);
+    }
     old.geometry = update.points;
+    old.keyframes = update.keyframes;
     old.anchor = update.enu_from_submap;
   }
   void ClearMaps(const rerun::RecordingStream& rec) {
@@ -683,14 +705,17 @@ struct Visualizer::Impl {
       DrawPositions(rec, key, {}, true);
     for (const auto& [key, points] : drawn_local_map)
       DrawPositions(rec, key, {}, false);
-    for (const auto& [id, submap] : drawn_submaps)
+    for (const auto& [id, submap] : drawn_submaps) {
       for (const auto& [key, points] : submap.chunks)
         DrawPositions(rec, key, {}, true, id);
+      if (submap.keyframes) DrawSubmapTrajectory(rec, id, nullptr);
+    }
     drawn_global_map.clear();
     drawn_local_map.clear();
     drawn_submaps.clear();
     drawn_local.reset();
     pending_static_map.clear();
+    pending_submap_trajectories.clear();
     pending_static_map_clear = true;
   }
   // 连接恢复时只刷新动态轨迹；地图的未确认变更由 Flush 按实体增量补发。
@@ -765,6 +790,8 @@ struct Visualizer::Impl {
               .throw_on_failure();
         }
       }
+      for (auto id : pending_submap_trajectories)
+        DrawSubmapTrajectory(rec, id, drawn_submaps.at(id).keyframes.get());
       error = rec.flush_blocking(.25f);
       if (error.is_err() && config.recording_path.empty() &&
           (error.code == rerun::ErrorCode::RecordingStreamFlushTimeout ||
@@ -777,6 +804,7 @@ struct Visualizer::Impl {
       refresh_pending = true;
     }
     pending_static_map.clear();
+    pending_submap_trajectories.clear();
     pending_static_map_clear = false;
     return true;
   }

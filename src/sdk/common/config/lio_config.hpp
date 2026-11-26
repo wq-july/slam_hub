@@ -5,9 +5,10 @@
 namespace SLAM::Localization {
 struct LioConfig {
   double static_duration_s = 5;
-  double window_duration_s = 5;  // 起步后最短收集时长，也是图窗口的最大跨度。
+  bool enable_initialization_optimization = true;
+  double window_duration_s = 5;  // 联合优化使用的运动窗口长度。
   double keyframe_interval_s = .125;
-  std::size_t max_keyframes = 40, max_points = 2000, min_matches = 30;
+  std::size_t max_points = 2000, min_matches = 30;
   bool redeskew_each_iteration = true;
   bool structural_gravity_enabled = true;
   double structural_gravity_std_rad = .01308996938995747;  // 0.75°，含外参与立面误差。
@@ -61,8 +62,7 @@ struct LioConfig {
            initialization_min_turn_rad <= 3.141592653589793 &&
            static_duration_s <= 60 &&
            window_duration_s >= keyframe_interval_s &&
-           window_duration_s <= 120 && max_keyframes >= 3 &&
-           max_keyframes <= 100 && min_matches >= 6 &&
+           window_duration_s <= 120 && min_matches >= 6 &&
            max_points >= min_matches && max_points <= 20000;
   }
 };

@@ -12,11 +12,14 @@ struct MappingConfig {
   std::size_t max_points_per_voxel = 256, max_points_per_leaf = 16;
   double graph_period_s = 5, gnss_period_s = 1;
   double relative_position_std_m = .2, relative_yaw_std_rad = .0174532925199433;
+  bool loop_closure_enabled = false;
+  double loop_search_radius_m = 10, loop_min_time_s = 30;
   bool IsValid() const {
     for (double v :
          {keyframe_distance_m, keyframe_angle_rad, keyframe_min_interval_s,
           submap_distance_m, submap_voxel_size_m, graph_period_s, gnss_period_s,
-          relative_position_std_m, relative_yaw_std_rad})
+          relative_position_std_m, relative_yaw_std_rad, loop_search_radius_m,
+          loop_min_time_s})
       if (!std::isfinite(v) || v <= 0) return false;
     return keyframe_min_interval_s >= .05 && keyframe_angle_rad <= 1 &&
            submap_distance_m >= keyframe_distance_m && submap_keyframes >= 2 &&

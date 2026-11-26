@@ -11,6 +11,7 @@
 namespace SLAM::Localization {
 namespace {
 constexpr size_t kMaxPendingMapTasks = 64;
+constexpr size_t kRefinementCloudBudget = 256 * 1024 * 1024;
 
 VoxelMapOptions MapOptions(const LocalizationConfig& config) {
   VoxelMapOptions options;
@@ -23,6 +24,9 @@ VoxelMapOptions MapOptions(const LocalizationConfig& config) {
 MapWorker::MapWorker(const LocalizationConfig& config)
     : config_(config),
       submaps_(config.mapping),
+      loop_closure_(config.mapping, [this](SubmapGraphResult result) {
+        SubmitGraphResult(std::move(result));
+      }),
       thread_(&MapWorker::Run, this) {}
 
 MapWorker::~MapWorker() {
@@ -41,6 +45,7 @@ uint64_t MapWorker::Begin(bool global, std::vector<MapKeyframe> seeds) {
   view_.reset();
   changes_.clear();
   requested_navigation_.setIdentity();
+  last_loop_fix_ = 0;
   tasks_.push_back({generation_, BeginSession{global, std::move(seeds)}});
   changed_.notify_one();
   return generation_;
@@ -97,6 +102,27 @@ void MapWorker::Correct(uint64_t generation,
   changed_.notify_one();
 }
 
+void MapWorker::ObserveGnss(uint64_t generation, LoopGnssFix fix) {
+  if (!config_.mapping.loop_closure_enabled || !fix.measurement.allFinite() ||
+      !fix.sigma.allFinite() || (fix.sigma.array() <= 0).any())
+    return;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (generation != generation_ ||
+      (last_loop_fix_ && (fix.time <= last_loop_fix_ ||
+       (fix.time - last_loop_fix_) * 1e-9 < config_.mapping.gnss_period_s)))
+    return;
+  last_loop_fix_ = fix.time;
+  tasks_.push_back({generation, std::move(fix)});
+  changed_.notify_one();
+}
+
+void MapWorker::SubmitGraphResult(SubmapGraphResult result) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (stopping_ || result.generation != generation_) return;
+  tasks_.push_back({result.generation, std::move(result)});
+  changed_.notify_one();
+}
+
 std::shared_ptr<const LocalMapView> MapWorker::View(uint64_t generation) const {
   std::lock_guard<std::mutex> lock(mutex_);
   if (generation != generation_ || !view_) return {};
@@ -124,8 +150,24 @@ std::vector<SubmapUpdate> MapWorker::TakeChanges(uint64_t generation) {
 }
 
 void MapWorker::Flush() {
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    idle_.wait(lock, [this] { return tasks_.empty() && !busy_; });
+  }
+  loop_closure_.Flush();
   std::unique_lock<std::mutex> lock(mutex_);
   idle_.wait(lock, [this] { return tasks_.empty() && !busy_; });
+}
+
+std::optional<SubmapGraph> MapWorker::FinalGraph(uint64_t generation) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (generation != generation_ || busy_ || !tasks_.empty() ||
+      !global_ || !submaps_.Size())
+    return {};
+  auto graph = submaps_.GraphSnapshot(generation);
+  graph.edges = loop_closure_.Edges(generation);
+  graph.keyframe_clouds = refinement_clouds_;
+  return graph;
 }
 
 void MapWorker::Insert(const MapKeyframe& keyframe) {
@@ -145,15 +187,24 @@ void MapWorker::Insert(const MapKeyframe& keyframe) {
   const auto& points = frame.full_reference ? *frame.full_reference : cloud;
   if (points.empty()) return;
   const auto id = submaps_.Insert(time, points, keyframe.pose);
+  if (global_ && config_.recording.enabled && config_.recording.refine_map_on_exit &&
+      !refinement_archive_full_) {
+    const size_t bytes = points.points.capacity() * sizeof(PointCloud::PointType);
+    if (bytes <= kRefinementCloudBudget - refinement_cloud_bytes_) {
+      refinement_clouds_.emplace(time, frame.full_reference ? frame.full_reference :
+          std::make_shared<const PointCloud::PclCloud>(std::move(cloud)));
+      refinement_cloud_bytes_ += bytes;
+    } else {
+      refinement_archive_full_ = true;
+      LOG(WARNING) << "达到离线关键帧点云缓存上限，后续区域只做子图平面优化";
+    }
+  }
   keyframes_.emplace_back(time, id);
   if (keyframes_.size() > config_.mapping.local_keyframes)
     keyframes_.pop_front();
   submaps_.SetLocalWindowStart(keyframes_.front().first);
   latest_position_ = keyframe.pose.translation();
-  if (global_)
-    submaps_.Optimize(time);
-  else
-    submaps_.DiscardInactiveGeometry();
+  if (!global_) submaps_.DiscardInactiveGeometry();
 }
 
 void MapWorker::Publish(uint64_t generation) {
@@ -245,24 +296,47 @@ void MapWorker::Run() {
     }
     try {
       bool updated = false;
+      uint64_t latest_graph_input = 0;
       std::optional<std::chrono::steady_clock::time_point> queued_keyframe;
       for (auto& task : batch) {
         if (auto* begin = std::get_if<BeginSession>(&task.payload)) {
           submaps_.Reset();
+          pending_loop_fixes_.clear();
+          graph_requested_at_ = 0;
+          graph_submaps_ = 0;
           keyframes_.clear();
+          refinement_clouds_.clear();
+          refinement_cloud_bytes_ = 0;
+          refinement_archive_full_ = false;
           indices_.clear();
           applied_navigation_.setIdentity();
           geometry_.reset();
           latest_position_.setZero();
           global_ = begin->global;
           for (const auto& seed : begin->seeds) Insert(seed);
+          if (!keyframes_.empty()) latest_graph_input = keyframes_.back().first;
           updated = true;
         } else if (auto* keyframe = std::get_if<MapKeyframe>(&task.payload)) {
           const auto last = keyframes_.empty() ? 0 : keyframes_.back().first;
           Insert(*keyframe);
           if (!keyframes_.empty() && keyframes_.back().first != last) {
             updated = true;
+            latest_graph_input = std::max(latest_graph_input, keyframe->frame->timestamp);
             if (!queued_keyframe) queued_keyframe = task.queued_at;
+          }
+        } else if (auto* fix = std::get_if<LoopGnssFix>(&task.payload)) {
+          if (global_) {
+            pending_loop_fixes_.push_back(std::move(*fix));
+            if (pending_loop_fixes_.size() > kMaxPendingMapTasks)
+              pending_loop_fixes_.pop_front();
+          }
+        } else if (const auto* graph = std::get_if<SubmapGraphResult>(&task.payload)) {
+          if (submaps_.ApplyGraph(*graph)) {
+            updated = true;
+            if (graph->loop_edges)
+              LOG(INFO) << "回环锚点已提交: generation=" << task.generation
+                        << " loop_edges=" << graph->loop_edges
+                        << " updated=" << graph->anchors.size();
           }
         } else {
           const auto& nav = std::get<Navigation>(task.payload);
@@ -279,11 +353,28 @@ void MapWorker::Run() {
             const auto& fix = *nav.fix;
             submaps_.AddGnss(fix.time, fix.predicted, fix.measurement,
                              fix.sigma, nav.fix_correction);
-            updated |= submaps_.Optimize(fix.time);
+            latest_graph_input = std::max(latest_graph_input, fix.time);
           }
         }
       }
+      // 点云线程可能落后 GNSS，等关键帧覆盖定位时刻再确定所属子图。
+      while (!pending_loop_fixes_.empty() && !keyframes_.empty() &&
+             pending_loop_fixes_.front().time <= keyframes_.back().first) {
+        latest_graph_input = std::max(latest_graph_input, pending_loop_fixes_.front().time);
+        submaps_.AddLoopFix(std::move(pending_loop_fixes_.front()));
+        pending_loop_fixes_.pop_front();
+      }
       if (updated) Publish(batch.back().generation);
+      const bool new_submap = config_.mapping.loop_closure_enabled &&
+                              submaps_.Size() > graph_submaps_;
+      const bool graph_due = latest_graph_input > graph_requested_at_ &&
+          (latest_graph_input - graph_requested_at_) * 1e-9 >=
+              config_.mapping.graph_period_s;
+      if (global_ && submaps_.Size() > 1 && (new_submap || graph_due)) {
+        graph_requested_at_ = std::max(graph_requested_at_, latest_graph_input);
+        graph_submaps_ = submaps_.Size();
+        loop_closure_.Request(submaps_.GraphSnapshot(batch.back().generation));
+      }
       if (queued_keyframe) {
         const double delay =
             std::chrono::duration<double, std::milli>(

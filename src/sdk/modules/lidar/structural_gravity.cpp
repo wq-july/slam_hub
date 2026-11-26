@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cmath>
 
-#include "common/running_statistics.hpp"
+#include "common/sample_statistics.hpp"
 #include "modules/imu/preintegration.hpp"
 #include "modules/lidar/lidar_processor.hpp"
 
@@ -29,7 +29,7 @@ std::optional<StructuralGravityMeasurement> StructuralGravity::Estimate(
   const double maximum_angle = config_.structural_gravity_max_angle_rad;
   struct Cluster {
     Eigen::Vector3d normal = Eigen::Vector3d::Zero();
-    RunningStatistics<3> positions;
+    SampleStatistics<3> positions;
   };
   std::vector<Cluster> clusters;
   for (const auto& point : points) {
@@ -55,7 +55,7 @@ std::optional<StructuralGravityMeasurement> StructuralGravity::Estimate(
   std::vector<Eigen::Vector3d> normals;
   for (const auto& cluster : clusters) {
     // 按方向计票，避免大墙上的大量相关邻域主导估计。
-    if (cluster.positions.count >= 12 &&
+    if (cluster.positions.Count() >= 12 &&
         cluster.positions.Variance().sum() > .5)
       normals.push_back(cluster.normal.normalized());
   }

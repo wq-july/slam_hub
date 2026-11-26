@@ -94,29 +94,6 @@ bool CoordinateTrans::ProjectPosition(const Eigen::Vector3d& position,
   return enu->allFinite();
 }
 
-bool CoordinateTrans::ProjectRelativePosition(const Eigen::Vector3d& position,
-                                              const Eigen::Vector3d& reference,
-                                              bool height_is_ellipsoidal,
-                                              Eigen::Vector3d* enu) const {
-  if (!enu || !position.allFinite() || !reference.allFinite() ||
-      std::abs(position.x()) > 180 || std::abs(reference.x()) > 180 ||
-      std::abs(position.y()) > 90 || std::abs(reference.y()) > 90)
-    return false;
-  auto point = position, origin = reference;
-  if (!height_is_ellipsoidal) point.z() = origin.z() = 0;
-  Eigen::Vector3d point_ecef, origin_ecef;
-  LLA2ECEF(point, &point_ecef);
-  LLA2ECEF(origin, &origin_ecef);
-  const double lon = Deg2Rad(reference.x()), lat = Deg2Rad(reference.y());
-  const double sl = std::sin(lon), cl = std::cos(lon);
-  const double sp = std::sin(lat), cp = std::cos(lat);
-  Eigen::Matrix3d rotation;
-  rotation << -sl, cl, 0, -sp * cl, -sp * sl, cp, cp * cl, cp * sl, sp;
-  *enu = rotation * (point_ecef - origin_ecef);
-  if (!height_is_ellipsoidal) enu->z() += position.z() - reference.z();
-  return enu->allFinite();
-}
-
 double CoordinateTrans::ComputeDistanceByLLH(const Eigen::Vector3d& p1,
                                              const Eigen::Vector3d& p2) {
   double lat1 = Deg2Rad(p1.y());

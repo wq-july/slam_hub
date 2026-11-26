@@ -10,6 +10,7 @@
 #include "modules/lidar/lidar_processor.hpp"
 #include "modules/map/display_map.hpp"
 #include "modules/map/map_worker.hpp"
+#include "modules/map/plane_refinement.hpp"
 #include "modules/map/voxel_map.hpp"
 #include "modules/imu/stationary_detector.hpp"
 #include "modules/system/recording/result_recorder.hpp"
@@ -45,8 +46,8 @@ void CheckStationary() {
   for (int i = 121; i <= 160; ++i) detector.AddImu(State(i * .01).imu_);
   CHECK(detector.Ready());
   const auto stats = detector.Statistics();
-  CHECK(stats && stats->samples.count == 160);
-  CHECK(stats->samples.AccelVariance().isZero());
+  CHECK(stats && stats->samples.Count() == 160);
+  CHECK(stats->samples.Variance().head<3>().isZero());
   CHECK(stationary(1.6));
   CHECK(stationary(1.595));
   CHECK(!stationary(1.605));
@@ -104,6 +105,15 @@ PointCloud::PclCloud Points(double x = 0) {
   p.push_back(pcl::PointXYZI(x + 1, 0, 0, 1));
   return p;
 }
+bool OptimizeSubmaps(SubmapManager& manager, const MappingConfig& config) {
+  std::optional<SubmapGraphResult> result;
+  LoopClosure backend(config, [&](SubmapGraphResult update) {
+    result = std::move(update);
+  });
+  backend.Request(manager.GraphSnapshot(1));
+  backend.Flush();
+  return result && manager.ApplyGraph(*result);
+}
 void CheckSubmaps() {
   MappingConfig config;
   config.submap_keyframes = 2;
@@ -128,7 +138,7 @@ void CheckSubmaps() {
   pose = correction * pose;
   CHECK(!manager.ShouldInsert(Time(3), pose,
                               false));  // 公共 ENU 修正不会伪造运动关键帧。
-  CHECK(manager.Optimize(Time(5)));
+  CHECK(OptimizeSubmaps(manager, config));
   for (auto& update : manager.TakeChanges()) display.SetSubmap(update);
   for (const auto& point : display.Snapshot())
     CHECK(std::abs(point.y - 1) < 1e-4);
@@ -191,7 +201,7 @@ void CheckActiveMapAgreement() {
   manager.AddGnss(Time(0), expected[0].translation(),
                   expected[0].translation() + Eigen::Vector3d(0, 1, 0),
                   Eigen::Vector3d::Constant(.1));
-  manager.Optimize(Time(20));
+  CHECK(OptimizeSubmaps(manager, config.mapping));
   for (int i = 3; i < 9; ++i)
     CHECK(manager.KeyframePose(Time(i))->matrix().isApprox(expected[i].matrix(),
                                                            1e-10));
@@ -261,6 +271,87 @@ void CheckAsyncMap() {
   CHECK(map.TakeChanges(next).empty());
   std::cout << "asynchronous map views, submap index reuse and session isolation PASS\n";
 }
+void CheckLoopClosure(bool overlapping) {
+  LocalizationConfig config;
+  config.recording.enabled = config.recording.refine_map_on_exit = true;
+  config.mapping.loop_closure_enabled = true;
+  config.mapping.submap_keyframes = 2;
+  config.mapping.local_keyframes = 3;
+  config.mapping.relative_position_std_m = .6;
+  MapWorker map(config);
+  auto frame = [&](double time, bool revisit = false) {
+    auto value = std::make_shared<LidarFrame>();
+    value->timestamp = Time(time);
+    const auto append = [&](double x, double y, double z) {
+      if (revisit && !overlapping) x += 30.;
+      value->points.push_back({{x, y, z}, Eigen::Matrix3d::Identity(), 1.});
+    };
+    for (int i = 0; i <= 27; ++i) {
+      for (int j = 0; j <= 19; ++j)
+        append(.4 * i, .4 * j, 0.);
+      for (int k = 1; k <= 10; ++k) {
+        append(.4 * i, 0., .4 * k);
+        if (i <= 19) append(0., .4 * i, .4 * k);
+      }
+    }
+    return value;
+  };
+  auto pose = Eigen::Isometry3d::Identity();
+  pose.translation().y() = -1.5;
+  const auto generation = map.Begin(true, {{frame(0), pose}});
+  map.ObserveGnss(generation, {Time(0), {0, 0, 0}, Eigen::Vector3d::Constant(.3)});
+  CHECK(map.Submit(generation, {frame(1), pose, false, true}));
+  map.Flush();
+  const auto initial = map.TakeChanges(generation);
+  CHECK(initial.size() == 1);
+  const auto old_points = initial.front().points;
+  const auto old_poses = initial.front().keyframes;
+  const auto add = [&](double time, double x, bool revisit = false) {
+    auto at = Eigen::Isometry3d::Identity();
+    at.translation().x() = x;
+    map.ObserveGnss(generation, {Time(time), {x, 0, 0}, Eigen::Vector3d::Constant(.3)});
+    CHECK(map.Submit(generation, {frame(time, revisit), at, false, true}));
+  };
+  add(15, 24);
+  add(16, 24);
+  add(30, 40);
+  add(31, 40);
+  add(50, 0, true);
+  add(51, 0, true);
+  add(52, .4, true);  // 封存重访子图，仍在前端活动窗口内。
+  map.Flush();
+  const auto updates = map.TakeChanges(generation);
+  const auto history = std::find_if(updates.begin(), updates.end(),
+      [](const SubmapUpdate& update) { return update.id == 1; });
+  if (overlapping) {
+    CHECK(history != updates.end() && history->points == old_points &&
+          history->keyframes == old_poses);
+    CHECK(std::abs(history->enu_from_submap.translation().y()) < 1.0);
+  } else {
+    CHECK(history == updates.end());
+  }
+  const auto view = map.View(generation);
+  CHECK(view && view->last_keyframe_pose.translation().isApprox(Eigen::Vector3d(.4, 0, 0)));
+  const auto revisit = std::find_if(view->submaps.begin(), view->submaps.end(),
+      [](const LocalMapView::Submap& submap) { return submap.id == 4; });
+  CHECK(revisit != view->submaps.end() && revisit->enu_from_submap.translation().isZero());
+  auto final = map.FinalGraph(generation);
+  CHECK(final && final->edges.size() == (overlapping ? 1 : 0));
+  CHECK(final->keyframe_clouds.count(Time(0)) == 1);
+  CHECK(final->keyframe_clouds.count(Time(52)) == 1);
+  if (overlapping) {
+    const auto online = final->nodes[3].anchor;
+    // 给在线阶段固定的子图加入独立的 ENU 约束，验证最终求解会更新它。
+    final->nodes[3].fixes.push_back({Eigen::Vector3d::Zero(),
+        online.translation() + Eigen::Vector3d(0, .8, 0),
+        Eigen::Vector3d::Constant(.05)});
+    CHECK(LoopClosure::Refine(*final, config.mapping));
+    CHECK((final->nodes[3].anchor.translation() - online.translation()).norm() > .01);
+  }
+  std::cout << (overlapping ? "GNSS-assisted loop corrects only archived submaps PASS"
+                            : "nearby GNSS with non-overlapping clouds rejects loop PASS")
+            << '\n';
+}
 void CheckRecording(const fs::path& root) {
   RecordingConfig config;
   config.enabled = true;
@@ -271,6 +362,9 @@ void CheckRecording(const fs::path& root) {
   CHECK(recorder.BeginSession(state));
   SubmapUpdate update{1, Time(0), Eigen::Isometry3d::Identity(),
                       std::make_shared<const PointCloud::PclCloud>(Points())};
+  update.keyframes = std::make_shared<const std::vector<DisplayPose>>(
+      std::vector<DisplayPose>{{Time(0), Eigen::Vector3d::Zero(),
+                                Eigen::Quaterniond::Identity()}});
   CHECK(recorder.LogSubmap(update));
   CHECK(recorder.LogStates({{state.timestamp_, state}}, state.timestamp_,
                            Time(100)));
@@ -280,6 +374,13 @@ void CheckRecording(const fs::path& root) {
   diagnostic.timestamp = Time(0);
   diagnostic.predicted_antenna_enu = {1, 2, 3};
   CHECK(recorder.LogGnssDiagnostics(diagnostic));
+  SubmapGraph graph;
+  graph.nodes.push_back({update.enu_from_submap, Eigen::Isometry3d::Identity(),
+                         {{Eigen::Vector3d::Zero(), {31, 0, 0},
+                           Eigen::Vector3d::Constant(.1)}},
+                         {}, update.points, update.timestamp, update.keyframes});
+  graph.keyframe_clouds.emplace(update.timestamp, update.points);
+  CHECK(recorder.FinalizeMap(std::move(graph), {}));
   CHECK(recorder.Stop());
   fs::path session;
   for (const auto& entry : fs::directory_iterator(directory))
@@ -292,6 +393,19 @@ void CheckRecording(const fs::path& root) {
   CHECK(world.size() == 2 && local.size() == 2);
   CHECK(world[0].x >= 30 && local[0].x == 0);
   CHECK(fs::file_size(session / "submaps.csv") > 50);
+  std::ifstream trajectory(session / "trajectory_optimized.tum");
+  std::string trajectory_header;
+  std::getline(trajectory, trajectory_header);
+  double seconds, x;
+  CHECK((trajectory >> seconds >> x) && seconds == 1. && x == 30.);
+  CHECK(fs::file_size(session / "submap_graph.yaml") > 50);
+  CHECK(fs::is_regular_file(session / "keyframes/1000000000.pcd"));
+  PointCloud::PclCloud refined;
+  CHECK(pcl::io::loadPCDFile((session / "global_map_refined.pcd").string(), refined) == 0);
+  CHECK(refined.size() == 2 && refined[0].x > 30.8);
+  CHECK(ResultRecorder::RefineRecordedMap(session.string()));
+  CHECK(pcl::io::loadPCDFile((session / "global_map.pcd").string(), world) == 0);
+  CHECK(world[0].x < 30.1);
   std::ifstream input(session / "gnss_diagnostics.csv");
   std::string header, row;
   std::getline(input, header);
@@ -299,6 +413,86 @@ void CheckRecording(const fs::path& root) {
   CHECK(header.find("lever_error_x") != std::string::npos && !row.empty());
   std::cout << "corrected full PCD, local submap PCD + anchors, GNSS "
                "diagnostics CSV PASS\n";
+}
+
+void CheckAdjacentRegistration() {
+  auto target = std::make_shared<PointCloud::PclCloud>();
+  for (int i = 0; i < 24; ++i)
+    for (int j = 1; j <= 16; ++j) {
+      target->emplace_back(.4f * i, .4f * j, 0.f, 1.f);
+      target->emplace_back(.4f * i, 0.f, .4f * j, 1.f);
+      target->emplace_back(0.f, .4f * i, .4f * j, 1.f);
+    }
+  const Eigen::Isometry3d correct = Eigen::Translation3d(2., .5, 0.) *
+      Eigen::AngleAxisd(.05, Eigen::Vector3d::UnitZ());
+  auto odometry = correct;
+  odometry.translation() += Eigen::Vector3d(.45, -.3, .22);
+  odometry.rotate(Eigen::AngleAxisd(.03, Eigen::Vector3d::UnitZ()));
+  auto source = std::make_shared<PointCloud::PclCloud>();
+  for (const auto& point : *target) {
+    const Eigen::Vector3d local = correct.inverse() * point.getVector3fMap().cast<double>();
+    source->emplace_back(local.x(), local.y(), local.z(), 1.f);
+  }
+  auto distant = std::make_shared<PointCloud::PclCloud>(*target);
+  auto next = Eigen::Isometry3d::Identity();
+  next.translation().x() = 100.;
+  SubmapGraph graph;
+  graph.nodes.push_back({Eigen::Isometry3d::Identity(), Eigen::Isometry3d::Identity(),
+                         {}, {}, target});
+  graph.nodes.push_back({odometry, odometry, {}, {}, source});
+  graph.nodes.push_back({odometry * next, next, {}, {}, distant});
+  CHECK(LoopClosure::Refine(graph, {}));
+  const auto matched = graph.nodes[0].anchor.inverse() * graph.nodes[1].anchor;
+  CHECK(matched.isApprox(correct, .015));
+  CHECK(graph.nodes[1].from_previous.isApprox(odometry));
+  const auto fallback = graph.nodes[1].anchor.inverse() * graph.nodes[2].anchor;
+  CHECK(fallback.isApprox(next, 1e-5));
+  std::cout << "adjacent GICP replaces biased odometry, no overlap keeps odometry PASS\n";
+}
+
+void CheckPlaneRefinement() {
+  auto cloud = std::make_shared<PointCloud::PclCloud>();
+  for (int i = 1; i <= 108; ++i)
+    for (int j = 1; j <= 72; ++j) {
+      const float a = 0.23f * i + 0.1f, b = 0.24f * j + 0.1f;
+      cloud->emplace_back(a, b, .45f, 1.f);
+      if (j < 30) {
+        cloud->emplace_back(a, 3.25f, b, 1.f);
+        cloud->emplace_back(5.3f, a, b, 1.f);
+      }
+    }
+  const auto origin = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d biased = Eigen::Translation3d(0., .32, .35) *
+      Eigen::AngleAxisd(.014, Eigen::Vector3d::UnitX());
+  auto distant = origin;
+  distant.translation().x() = 100.;
+  SubmapGraph graph;
+  graph.nodes.push_back({origin, origin, {}, {}, cloud});
+  graph.nodes.push_back({distant, distant, {}, {}, cloud});
+  graph.nodes.push_back({biased, distant.inverse() * biased, {}, {}, cloud});
+  graph.edges.push_back({0, 2, origin, Eigen::Matrix4d::Identity()});
+
+  auto no_overlap = graph;
+  no_overlap.nodes[2].anchor = distant;
+  CHECK(!RefineMapPlanes(no_overlap, .2));
+  CHECK(no_overlap.nodes[2].anchor.isApprox(distant));
+  CHECK(RefineMapPlanes(graph, .2));
+  const auto refined = graph.nodes[0].anchor.inverse() * graph.nodes[2].anchor;
+  CHECK(refined.translation().norm() < .55 * biased.translation().norm());
+
+  // 子图锚点正确时，仍能纠正子图内单帧造成的错层并重新投点。
+  graph.nodes[0].anchor = graph.nodes[2].anchor = origin;
+  graph.nodes[0].keyframes = std::make_shared<const std::vector<DisplayPose>>(
+      std::vector<DisplayPose>{{1, Eigen::Vector3d::Zero(), Eigen::Quaterniond::Identity()}});
+  graph.nodes[2].keyframes = std::make_shared<const std::vector<DisplayPose>>(
+      std::vector<DisplayPose>{{3, biased.translation(), Eigen::Quaterniond(biased.linear())}});
+  graph.keyframe_clouds = {{1, cloud}, {3, cloud}};
+  CHECK(RefineMapPlanes(graph, .2));
+  const auto& a = graph.nodes[0].keyframes->front();
+  const auto& b = graph.nodes[2].keyframes->front();
+  CHECK((a.position - b.position).norm() < .55 * biased.translation().norm());
+  CHECK(graph.nodes[2].points != cloud && !graph.nodes[2].points->empty());
+  std::cout << "held-out planes correct loop and keyframe offsets, no overlap keeps poses PASS\n";
 }
 }  // namespace
 int main(int argc, char** argv) {
@@ -310,6 +504,10 @@ int main(int argc, char** argv) {
     CheckSubmaps();
     CheckActiveMapAgreement();
     CheckAsyncMap();
+    CheckLoopClosure(true);
+    CheckLoopClosure(false);
+    CheckAdjacentRegistration();
+    CheckPlaneRefinement();
     const auto stamp =
         std::chrono::steady_clock::now().time_since_epoch().count();
     CheckRecording(argc > 1 ? fs::path(argv[1])

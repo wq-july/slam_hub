@@ -9,11 +9,12 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <system_error>
 #include <thread>
 #include <utility>
 
-#include "modules/initialization/initializer.hpp"
+#include "modules/initialization/initialization.hpp"
 #include "modules/system/recording/result_recorder.hpp"
 #include "modules/system/visualizer/visualizer.hpp"
 
@@ -34,7 +35,7 @@ std::optional<T> PopReady(std::deque<T>& inputs, std::mutex& mutex,
 }  // namespace
 
 LocFrontEnd::LocFrontEnd(
-    std::shared_ptr<TimestampQueue<Observation>> observations,
+    std::shared_ptr<TimeBuffer<Observation, std::multimap>> observations,
     std::shared_ptr<Visualizer> visualizer,
     std::shared_ptr<ResultRecorder> recorder)
     : visualizer_(std::move(visualizer)),
@@ -52,23 +53,23 @@ LocFrontEnd::~LocFrontEnd() {
 bool LocFrontEnd::Init(const LocalizationConfig& config) {
   if (thread_ || owns_stationary_detector_ || !config.gnss_position.IsValid())
     return false;
-  if (!config.gnss_initialization.IsValid() || !config.lio.IsValid() ||
-      !config.gravity.IsValid() || !config.WheelCalibrationIsValid() ||
+  if (!config.enable_lidar) {
+    LOG(ERROR) << "联合初始化需要启用激光雷达输入";
+    return false;
+  }
+  if (!config.lio.IsValid() || !config.gravity.IsValid() ||
+      !config.WheelCalibrationIsValid() ||
       !config.stationary.IsValid() || !config.mapping.IsValid())
     return false;
   config_ = config;
   wheel_processor_ = std::make_unique<WheelProcessor>(config);
   if (!observation_queue_)
-    observation_queue_ = std::make_shared<TimestampQueue<Observation>>(
+    observation_queue_ = std::make_shared<TimeBuffer<Observation, std::multimap>>(
         1000, Observation::UpdatePriority);
   gnss_processor_ = std::make_unique<GnssProcessor>(
-      config, *observation_queue_,
-      config.enable_lidar ? &graph_observation_queue_ : nullptr, &imu_history_);
-  if (config.enable_lidar) {
-    map_worker_ = std::make_unique<MapWorker>(config);
-    lidar_ = std::make_unique<LidarWorker>(
-        config, *observation_queue_, &graph_observation_queue_);
-  }
+      config, *observation_queue_, &imu_history_);
+  map_worker_ = std::make_unique<MapWorker>(config);
+  lidar_ = std::make_unique<LidarWorker>(config, *observation_queue_);
   NoiseCovariance noise = NoiseCovariance::Zero();
   const double densities[] = {config.imu_noise.gyro, config.imu_noise.accel,
                               config.imu_noise.gyro_bias,
@@ -81,9 +82,7 @@ bool LocFrontEnd::Init(const LocalizationConfig& config) {
     const double floors[] = {
         config.lio.gyro_noise_floor, config.lio.accel_noise_floor,
         config.lio.gyro_walk_floor, config.lio.accel_walk_floor};
-    const double density = config.enable_lidar
-                               ? std::max(densities[i], floors[i])
-                               : densities[i];
+    const double density = std::max(densities[i], floors[i]);
     noise.block<3, 3>(i * 3, i * 3).diagonal().setConstant(density * density);
   }
   noise(StateLayout::WheelScaleNoise, StateLayout::WheelScaleNoise) =
@@ -95,11 +94,7 @@ bool LocFrontEnd::Init(const LocalizationConfig& config) {
     LOG(ERROR) << "进程内静止检测器已有一条 IMU 时间轴";
     return false;
   }
-  initializer_ = std::make_unique<Initializer>(
-      config, imu_history_, *gnss_processor_, lidar_.get(), *observation_queue_,
-      map_worker_.get(), graph_observation_queue_);
-  if (!initializer_->Init()) {
-    initializer_.reset();
+  if (!StartInitialization()) {
     stationary_detector_.Stop();
     owns_stationary_detector_ = false;
     return false;
@@ -131,7 +126,7 @@ bool LocFrontEnd::SetImu(const Imu& imu) {
       (last_received_imu_ts_ && *last_received_imu_ts_ >= imu.meas_ts_ns))
     return false;
   stationary_detector_.AddImu(imu);
-  imu_history_.Push(imu);
+  imu_history_.Push(imu.meas_ts_ns, imu);
   last_received_imu_ts_ = imu.meas_ts_ns;
   return true;
 }
@@ -142,7 +137,7 @@ bool LocFrontEnd::SetGnss(const Gnss& gnss) {
   std::lock_guard<std::mutex> lock(gnss_input_mutex_);
   if (!gnss_processor_ ||
       (last_received_gnss_ts_ && time <= *last_received_gnss_ts_) ||
-      !gnss_processor_->SetGnss(gnss, imu_history_.Latest()))
+      !gnss_processor_->SetGnss(gnss, imu_history_.LatestTime()))
     return false;
   last_received_gnss_ts_ = time;
   return true;
@@ -159,7 +154,7 @@ bool LocFrontEnd::SetPointCloud(std::shared_ptr<const PointCloud> cloud) {
 }
 bool LocFrontEnd::WorldAligned() const {
   std::lock_guard<std::mutex> lock(processing_mutex_);
-  return filter_.has_state();
+  return !initializer_ && filter_.has_state();
 }
 
 bool LocFrontEnd::SetCan(const Can& can) {
@@ -201,13 +196,20 @@ void LocFrontEnd::Run() {
   }
   {
     std::lock_guard<std::mutex> lock(processing_mutex_);
-    if (filter_.has_state()) {
+    if (!initializer_ && filter_.has_state()) {
       if (lidar_) {
         lidar_->Flush();
         ProcessObservations(true);
         map_worker_->Flush();
       }
-      if (filter_.has_state()) PublishStates(true);
+      if (!initializer_ && filter_.has_state()) {
+        PublishStates(true);
+        if (recorder_ && recorder_->enabled() && config_.recording.refine_map_on_exit &&
+            map_worker_) {
+          if (auto graph = map_worker_->FinalGraph(map_generation_))
+            recorder_->FinalizeMap(std::move(*graph), config_.mapping);
+        }
+      }
     }
   }
   SetFinish();
@@ -215,61 +217,54 @@ void LocFrontEnd::Run() {
 
 std::optional<SensorState> LocFrontEnd::state() const {
   std::lock_guard<std::mutex> lock(processing_mutex_);
-  if (!filter_.has_state()) return std::nullopt;
+  if (initializer_ || !filter_.has_state()) return std::nullopt;
   return filter_.state();
 }
 std::optional<SensorState> LocFrontEnd::BootstrapState() const {
   std::lock_guard<std::mutex> lock(processing_mutex_);
-  if (filter_.has_state()) return filter_.state();
-  return initializer_ ? initializer_->BootstrapState() : std::nullopt;
+  if (initializer_) return initializer_->BootstrapState();
+  if (!filter_.has_state()) return std::nullopt;
+  return filter_.state();
 }
 
 std::optional<SensorState> LocFrontEnd::StateAt(uint64_t timestamp) const {
   std::lock_guard<std::mutex> lock(processing_mutex_);
+  if (initializer_) return std::nullopt;
   return filter_.StateAt(timestamp);
 }
 
 bool LocFrontEnd::ProcessInitialization() {
-  auto result = initializer_->TakeResult();
-  if (!result) return false;
-  if (result->replayed_filter) {
-    gnss_initialization_time_ = result->observation_start;
-    filter_ = std::move(*result->replayed_filter);
-  } else {
-    gnss_initialization_time_ =
-        std::max(result->state.timestamp_, result->observation_start);
-  }
-  if (!result->replayed_filter &&
-      !filter_.SetInitialState(result->state, gnss_initialization_time_)) {
-    ResetEstimation();
+  if (!initializer_->TakeResult(gnss_initialization_time_, map_generation_))
     return false;
-  }
   gnss_processor_->FinishInitialization();
-  if (lidar_) {
-    map_generation_ = result->map_generation;
-    lidar_->FinishInitialization();
-    waiting_for_first_map_ = false;
-    LOG(INFO) << "联合初始化完成，滤波状态与地图统一为 ENU: "
-              << gnss_initialization_time_;
-    const auto& initial = result->state.nominal_state_;
-    const auto rotation = initial.q().toRotationMatrix();
-    LOG(INFO) << "ENU 初值：p=" << initial.p().transpose()
-              << ", v=" << initial.v().transpose() << ", yaw_deg="
-              << std::atan2(rotation(1, 0), rotation(0, 0)) * 180 /
-                     std::acos(-1.0);
-  }
+  lidar_->FinishInitialization();
+  waiting_for_first_map_ = false;
+  LOG(INFO) << "初始化完成，滤波状态与地图统一为 ENU: "
+            << gnss_initialization_time_
+            << " graph_enabled=" << config_.lio.enable_initialization_optimization;
+  const auto& initial = filter_.state().nominal_state_;
+  const auto rotation = initial.q().toRotationMatrix();
+  LOG(INFO) << "ENU 初值：p=" << initial.p().transpose()
+            << ", v=" << initial.v().transpose() << ", yaw_deg="
+            << std::atan2(rotation(1, 0), rotation(0, 0)) * 180 /
+                   std::acos(-1.0);
   initializer_.reset();
-  while (graph_observation_queue_.Pop()) {}
   if (visualizer_) visualizer_->BeginSession(filter_.state());
   if (recorder_) recorder_->BeginSession(filter_.state());
   return true;
 }
 
 bool LocFrontEnd::FrontendProcess() {
-  const auto ready = imu_history_.Latest();
+  const auto ready = imu_history_.LatestTime();
   gnss_processor_->Advance(ready);
-  if (!filter_.has_state() && !ProcessInitialization()) {
-    if (ready && initializer_->stage() == InitializationStage::kCollectingMotion)
+  if (initializer_ && !ProcessInitialization()) {
+    if (initializer_->stage() == InitializationStage::kFailed) {
+      LOG(WARNING) << "初始化滤波时间轴不可用，重新初始化";
+      ResetEstimation();
+      return false;
+    }
+    if (ready &&
+        initializer_->stage() == InitializationStage::kDynamicInitializing)
       ProcessPendingWheel(*ready);
     AdvanceLidar();
     return false;
@@ -347,9 +342,8 @@ void LocFrontEnd::ProcessStationary() {
 }
 void LocFrontEnd::AdvanceLidar() {
   if (!lidar_ || !lidar_->CanDispatch()) return;
-  const auto moving_since = gnss_processor_->MotionSince();
-  if (!filter_.has_state()) {
-    lidar_->AdvanceInitialization(imu_history_, moving_since);
+  if (initializer_) {
+    lidar_->AdvanceInitialization(imu_history_);
     return;
   }
   auto view = map_worker_->View(map_generation_);
@@ -362,7 +356,7 @@ void LocFrontEnd::AdvanceLidar() {
                                   filter_.history().begin()->first);
   lidar_->Advance(imu_history_, filter_.state().timestamp_,
                   [&](uint64_t t) { return filter_.StateAt(t); },
-                  std::move(view), moving_since, min_time);
+                  std::move(view), min_time);
 }
 
 bool LocFrontEnd::ApplyLidarObservation(Observation observation, bool finishing) {
@@ -425,8 +419,18 @@ bool LocFrontEnd::ProcessObservations(bool finishing) {
       if (!ApplyLidarObservation(std::move(*observation), finishing)) return false;
       continue;
     }
-    if (observation->gnss_fix_ && !config_.gnss_position.enabled) continue;
     const auto type = observation->type_;
+    if (type == ObservationType::kGnss && config_.mapping.loop_closure_enabled &&
+        observation->gnss_fix_ &&
+        gnss_processor_->IsInitializationFix(*observation->gnss_fix_)) {
+      Eigen::Vector3d sigma = observation->noise_covariance_.diagonal().cwiseSqrt();
+      const auto& reported = observation->gnss_fix_->position_std_dev;
+      for (int axis = 0; axis < 3; ++axis)
+        if (std::isfinite(reported[axis])) sigma[axis] = std::max(sigma[axis], reported[axis]);
+      map_worker_->ObserveGnss(map_generation_,
+                              {observation_time, observation->measurement_, sigma});
+    }
+    if (type == ObservationType::kGnss && !config_.gnss_position.enabled) continue;
     const auto before = filter_.state().nominal_state_;
     std::optional<Eigen::Vector3d> antenna;
     Eigen::Vector3d measurement, sigma;
@@ -462,8 +466,19 @@ bool LocFrontEnd::ProcessObservations(bool finishing) {
   return true;
 }
 
+bool LocFrontEnd::StartInitialization() {
+  auto initialization = std::make_unique<Initialization>(config_);
+  initialization->SetInputs(imu_history_, *gnss_processor_, *observation_queue_);
+  initialization->SetFilter(filter_);
+  initialization->SetLidarWorker(*lidar_);
+  initialization->SetMapWorker(*map_worker_);
+  if (!initialization->Init()) return false;
+  initializer_ = std::move(initialization);
+  return true;
+}
+
 void LocFrontEnd::ResetEstimation() {
-  if (filter_.has_state()) {
+  if (!initializer_ && filter_.has_state()) {
     if (map_worker_) map_worker_->Flush();
     PublishStates(true);
   }
@@ -473,19 +488,19 @@ void LocFrontEnd::ResetEstimation() {
   displayed_map_revision_ = 0;
   display_submap_updates_.clear();
   initializer_.reset();
+  filter_.Reset();
   if (lidar_) lidar_->Reset();
   {
     std::lock_guard<std::mutex> lock(imu_input_mutex_);
     stationary_detector_.Reset();
     imu_history_.Clear();
   }
-  gnss_processor_->Reset();
-  while (observation_queue_->Pop()) {}
-  while (graph_observation_queue_.Pop()) {}
-  initializer_ = std::make_unique<Initializer>(
-      config_, imu_history_, *gnss_processor_, lidar_.get(), *observation_queue_,
-      map_worker_.get(), graph_observation_queue_);
-  if (!initializer_->Init()) RequestFinish();
+  {
+    std::lock_guard<std::mutex> lock(gnss_input_mutex_);
+    gnss_processor_->Reset();
+    while (observation_queue_->Pop()) {}
+    if (!StartInitialization()) RequestFinish();
+  }
   map_generation_ = 0;
   waiting_for_first_map_ = false;
   stationary_ = false;
@@ -495,7 +510,6 @@ void LocFrontEnd::ResetEstimation() {
   lever_error_squared_ = 0;
   lever_error_samples_ = 0;
   gnss_initialization_time_ = 0;
-  filter_.Reset();
   gnss_accepted_ = gnss_rejected_ = lidar_accepted_ = update_report_time_ = 0;
   lidar_rejected_ = lidar_no_matches_ = 0;
   wheel_accepted_ = wheel_rejected_ = 0;

@@ -28,7 +28,8 @@ MSFNode::MSFNode(const rclcpp::NodeOptions &options) : Node("msfslam", options) 
   const auto share = ament_index_cpp::get_package_share_directory("msfslam");
   const auto config_path =
       declare_parameter<std::string>("config_path", share + "/config/localization.yaml");
-  const auto config = LoadConfig(config_path);
+  auto config = LoadConfig(config_path);
+  config.enable_lidar = declare_parameter<bool>("enable_lidar", config.enable_lidar);
   loc_system_ = std::make_unique<LocSystem>(config);
   gnss_ublox_ = config.gnss_ublox;
   gnss_track_from_east_ = config.gnss_track_from_east;
@@ -90,11 +91,9 @@ MSFNode::MSFNode(const rclcpp::NodeOptions &options) : Node("msfslam", options) 
           std::bind(&MSFNode::SetImage, this, std::placeholders::_1), opts);
     }
   }
-  if (declare_parameter<bool>("enable_lidar", config.enable_lidar)) {
-    lidar_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-        lidar_topic, rclcpp::SensorDataQoS().keep_last(1),
-        std::bind(&MSFNode::SetPointCloud, this, std::placeholders::_1), add_sub(lidar_group_));
-  }
+  lidar_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+      lidar_topic, rclcpp::SensorDataQoS().keep_last(1),
+      std::bind(&MSFNode::SetPointCloud, this, std::placeholders::_1), add_sub(lidar_group_));
   if (declare_parameter<bool>("enable_gnss", config.enable_gnss)) {
     if (config.gnss_format == "navinst_gps_fix") {
       navinst_gnss_sub_ = create_subscription<msfslam::msg::NavinstGpsFix>(
@@ -111,7 +110,7 @@ MSFNode::MSFNode(const rclcpp::NodeOptions &options) : Node("msfslam", options) 
     }
   }
   if (!gnss_sub_ && !gnss_pvt_sub_ && !navinst_gnss_sub_)
-    LOG(WARNING) << "GNSS input disabled; GNSS-only initialization will remain waiting";
+    LOG(WARNING) << "GNSS 输入已关闭，联合初始化将继续等待 GNSS 观测";
   input_status_[size_t(Input::Imu)].topic = imu_topic;
   input_status_[size_t(Input::Wheel)].topic = odom_topic;
   if (image_sub_ || compressed_image_sub_) input_status_[size_t(Input::Image)].topic = image_topic;
@@ -165,7 +164,7 @@ void MSFNode::PrintInputStatus() {
   const bool enu_state = state.has_value();
   if (!state) state = loc_system_->BootstrapState();
   if (state) {
-    text << (enu_state ? "ENU ESKF 时间=" : "ENU 种子时间（待联合初始化）=")
+    text << (enu_state ? "ENU ESKF 时间=" : "初始化内部滤波时间=")
          << std::setprecision(3) << state->timestamp_*1e-9;
     if (latest >= state->timestamp_)
       text << "，落后IMU=" << (latest-state->timestamp_)*1e-9 << "s";

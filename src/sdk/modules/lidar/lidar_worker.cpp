@@ -12,11 +12,10 @@
 namespace SLAM::Localization {
 
 LidarWorker::LidarWorker(const LocalizationConfig& config,
-                        TimestampQueue<Observation>& observations,
-                        TimestampQueue<Observation>* graph_observations)
+                        TimeBuffer<Observation, std::multimap>& observations)
     : processor_(config),
+      stationary_speed_limit_(config.stationary.max_fused_speed_mps),
       observations_(observations),
-      graph_observations_(graph_observations),
       calibration_(config),
       thread_(&LidarWorker::Run, this) {}
 
@@ -44,13 +43,15 @@ bool LidarWorker::CanDispatch() const {
 }
 
 bool LidarWorker::Advance(
-    const ImuHistory& imus, std::optional<uint64_t> prediction_ready,
+    const TimeBuffer<Imu, std::deque>& imus, std::optional<uint64_t> prediction_ready,
     const std::function<std::optional<SensorState>(uint64_t)>& state_at,
-    std::shared_ptr<const LocalMapView> map,
-    std::optional<uint64_t> moving_since, uint64_t min_time) {
-  const auto ready = imus.Latest();
+    std::shared_ptr<const LocalMapView> map, uint64_t min_time) {
+  const auto ready = imus.LatestTime();
   if (!ready) return false;
   const bool collect_graph = !map && initializing_.load();
+  const auto& detector = StationaryDetector::GetInstance();
+  const auto motion_begin = collect_graph ? detector.FirstMotionTime()
+                                         : std::nullopt;
   std::shared_ptr<const PointCloud> cloud;
   bool stationary = false;
   {
@@ -59,16 +60,15 @@ bool LidarWorker::Advance(
     while (!inputs_.empty()) {
       const auto time = inputs_.front()->meas_ts_ns;
       if (time > *ready) return false;
-      const auto state = StationaryDetector::GetInstance().StateAt(time);
+      const auto state = detector.StateAt(time);
       if (time <= min_time || state == MotionState::kUnknown) {
         inputs_.pop_front();
         continue;
       }
       stationary = state == MotionState::kStationary &&
-                   (!moving_since || time < *moving_since);
-      if (!stationary && !collect_graph &&
-          (!map || !prediction_ready || time > *prediction_ready))
-        return false;
+                   (!motion_begin || time < *motion_begin);
+      if (map && (!prediction_ready || time > *prediction_ready)) return false;
+      if (!map && !collect_graph && !stationary) return false;
       cloud = std::move(inputs_.front());
       inputs_.pop_front();
       break;
@@ -76,11 +76,15 @@ bool LidarWorker::Advance(
   }
   if (!cloud) return false;
   Job job;
+  const auto state = map ? state_at(cloud->meas_ts_ns) : std::nullopt;
+  // 匀速行驶时 IMU 可能平稳，正常建图用同刻融合速度排除误判。
+  if (stationary && state &&
+      state->nominal_state_.v().norm() > stationary_speed_limit_)
+    stationary = false;
   job.stationary = stationary;
   if (!stationary && map) {
-    auto state = state_at(cloud->meas_ts_ns);
     if (!state) return false;
-    job.prediction = std::move(*state);
+    job.prediction = *state;
     job.imus = imus.Around(cloud->meas_ts_ns, 256);
     job.map = std::move(map);
   }
@@ -98,8 +102,8 @@ bool LidarWorker::Advance(
 }
 
 bool LidarWorker::AdvanceInitialization(
-    const ImuHistory& imus, std::optional<uint64_t> moving_since) {
-  return Advance(imus, std::nullopt, {}, nullptr, moving_since, 0);
+    const TimeBuffer<Imu, std::deque>& imus) {
+  return Advance(imus, std::nullopt, {}, nullptr, 0);
 }
 
 StaticLidarSnapshot LidarWorker::StaticStatistics() const {
@@ -196,13 +200,6 @@ void LidarWorker::PublishObservation(LidarFrame frame, const Job& job) {
     data.navigation = job.map->navigation;
   }
   observation.lidar_ = std::make_shared<const LidarObservationData>(std::move(data));
-  if (graph_observations_ && initializing_.load()) {
-    Observation graph;
-    graph.timestamp_ = time;
-    graph.type_ = ObservationType::kLidar;
-    graph.lidar_ = observation.lidar_;
-    graph_observations_->Push(time, std::move(graph));
-  }
   observations_.Push(time, std::move(observation));
 }
 

@@ -18,7 +18,7 @@
 
 `StationaryDetector` 只接收 IMU，满 160 帧后才输出静止或运动状态，同时提供逐轴比力、角速度的均值和方差。检测器按 IMU 时间戳记录状态。查询在两帧之间时，只有两帧均为静止且时间连续才返回静止。初始化直接读取连续静止段的流式统计量。
 
-匀速直行也可能得到平稳的 IMU 信号。前端施加静止约束还要求融合速度模长低于 `stationary.max_fused_speed_mps`，默认 0.2 m/s。轮速持续作为独立速度观测参与融合。零速度观测默认约 10 Hz，使用 `z=0,h(x)=v_ENU`。静止期间，前端关闭 GNSS 的位置先验方差下限，并按接收周期缩放测量方差，使等效信息率约为配置的 1 Hz。后续绝对位置修正通过地图锚点协调处理。
+匀速直行也可能得到平稳的 IMU 信号。前端施加静止约束还要求融合速度模长低于 `stationary.max_fused_speed_mps`，默认 0.2 m/s。正常建图也用同刻融合速度排除这种误判。轮速持续作为独立速度观测参与融合。零速度观测默认约 10 Hz，使用 `z=0,h(x)=v_ENU`。GNSS 在静止时继续产生合格的位置观测，噪声可使用静止段统计的三轴标准差。后续绝对位置修正通过地图锚点协调处理。
 
 ROS 的 `msfslam/msg/WheelEncoder` 保留左右轮速和累计计数字段。有效的轮速用于速度观测。累计脉冲不进入静止判定。
 
@@ -41,7 +41,9 @@ ROS 的 `msfslam/msg/WheelEncoder` 保留左右轮速和累计计数字段。有
 
 公共导航修正一致地移动所有仍覆盖局部关键帧窗口的子图，而非只移动最后一张子图。这些活动子图锚点在后端优化中固定，保持与局部匹配地图一致；退出局部窗口后，后端每约 5s 优化历史子图的 ENU 平移和 yaw，使用相邻子图相对边及**通过滤波创新门限**的 GNSS 天线位置因子；GNSS 约 1Hz 抽样、使用鲁棒核。重力方向不作为全局优化自由度。
 
-这是用于地图一致性的独立后端，前端相对约束和 GNSS 之间的相关性尚未完整建模，不是全历史状态/地图点的联合 BA，也没有回环。后端结果不把同一 GNSS 再作为一次滤波更新。历史输出导航轨迹仍是当时的滤波结果；优化后地图锚点单独保存。
+子图优化在 `LoopClosure` 后台线程运行。打开 `mapping.loop_closure_enabled` 后，新子图封存时用接收机质量合格的 GNSS 位置找历史候选，筛选距离、时间间隔、高差和离开后重返。候选检索使用接收机精度，包括可能被前端创新门限拒绝的定位。后台用降采样点云做 GICP，再按双向重叠、残差和几何约束的秩筛选回环边。
+
+相邻子图边、GNSS 绝对位置边和回环边共用一张子图位姿图。地图线程校验会话、活动边界和历史锚点后提交结果。活动子图与前端继续使用同一套导航修正。全局显示和保存使用更新后的锚点生成历史关键帧轨迹，`trajectory.csv/.tum` 继续记录完整滤波输出。
 
 存储按子图 ID 替换贡献：旧空间块会清除，移动后的同一子图不会留下旧位置点云。Rerun 按子图记录局部几何和独立的 ENU 变换，只有几何变化才重发对应空间块；局部匹配地图同样使用存储坐标加公共变换。子图贡献不受滤波回放窗口的冻结边界限制。地图角度一致性与发送恢复的修复说明见 [map_visualization_consistency.md](map_visualization_consistency.md)。
 
@@ -70,7 +72,23 @@ Rerun 保留绿色原始 GNSS，并增加橙色预测天线点，二者共用时
 - `reference_aligned.csv/.tum`：共同 ENU、按估计时刻插值的参考。
 - `global_map.pcd`：按最终子图锚点导出的全局稀疏地图，覆盖所有已建图区域。
 - `submaps.csv`、`submaps/<id>.pcd`：ENU 锚点和局部子图点云，可重新放置子图。
+- `trajectory_optimized.csv/.tum`：按最终子图锚点计算的历史关键帧位姿。
 - `gnss_diagnostics.csv`：同刻杆臂、天线位置残差及融合状态。
+
+启用 `recording.refine_map_on_exit` 后，Ctrl+C 正常退出时先保存在线结果与 `submap_graph.yaml`。精修用两档点云分辨率匹配相邻子图和已有回环。相邻子图以里程计边为配准初值，配准通过重叠率、残差和几何退化检查时，用几何相对位姿和信息矩阵替换对应里程计边。配准失败的相邻子图继续使用原里程计边。已有回环在匹配质量改善时更新。全局求解允许所有子图锚点调整 XYZ 和 yaw，包括在线期间固定的活动子图。精修输出为 `global_map_refined.pcd` 和 `trajectory_refined.csv/.tum`，与在线文件使用同一个 ENU。
+
+可以使用原会话中的 `submap_graph.yaml` 和 `submaps/` 重跑精修。
+
+位姿图求解后，退出精修会在已有回环和相邻视图的重叠区域做两级体素平面 BA。每对匹配面片使用共享平面，求解同时调整位姿和平面的法向及偏移，软先验和相邻位姿约束限制变形。空间留出的面片用于检查回环面厚度、覆盖率及相邻接缝。质量检查失败时保留进入该阶段的结果。
+
+开启 `recording.refine_map_on_exit` 后再回灌时，会保存建图关键帧的去畸变点云 `keyframes/<timestamp_ns>.pcd`。回环两侧有完整点云的子图还可细化逐帧位姿，并重新投点重建相关子图。逐帧点云缓存上限为 256 MiB，超限区域沿用子图级精修。已有子图检查点兼容子图级平面优化。
+
+```bash
+source scripts/env.sh
+build/msfslam/msf_lio_replay --refine-map /path/to/session-directory
+```
+
+ROS 启动文件的 `shutdown_timeout_s` 默认给节点 120 秒完成退出保存与精修。
 
 ```bash
 bash scripts/build.sh -DMSFSLAM_BUILD_ALGORITHM_CHECKS=ON
@@ -106,4 +124,4 @@ build/msfslam/msf_lio_replay --check-wheel-encoder
 
 所有诊断行满足 `observed_lever - lever_error = configured_lever`，以及 `GNSS - predicted_antenna = residual`。预测天线到 IMU 的距离恒为配置杆臂模长 0.304867m；该距离不依赖车辆是否静止。该回放的更新后天线位置三维残差 RMS 为 0.404m，包含 GNSS 和估计误差，不能当作外参标定精度。
 
-完整指标保存在 [stationary_validation.json](diagnostics/stationary_validation.json)。其中融合计数来自最后一条周期日志，可能略早于结束；保存文件计数则来自完整会话。当前子图后端是独立的地图一致性优化，不包含回环和全历史导航状态联合优化。
+完整指标保存在 [stationary_validation.json](diagnostics/stationary_validation.json)。其中融合计数来自最后一条周期日志，可能略早于结束；保存文件计数来自完整会话。这次历史回放早于回环功能接入。

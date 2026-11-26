@@ -83,32 +83,42 @@ int main(int argc, char** argv) {
     auto cloud = std::make_shared<PointCloud::PclCloud>();
     cloud->push_back(pcl::PointXYZI(1, 1, 1, 1));
     cloud->push_back(pcl::PointXYZI(2, 2, 2, 1));
+    auto keyframes = std::make_shared<std::vector<DisplayPose>>();
+    keyframes->push_back({state.timestamp_, {0, 0, 0}, Eigen::Quaterniond::Identity()});
+    keyframes->push_back({state.timestamp_ + 200'000'000, {1, 0, 0},
+                          Eigen::Quaterniond::Identity()});
     auto pose = Eigen::Isometry3d::Identity();
     Require(vis.LogMap(cloud, pose));
-    Require(vis.LogSubmaps({{7, state.timestamp_, pose, cloud}}));
+    Require(vis.LogSubmaps({{7, state.timestamp_, pose, cloud, keyframes}}));
     const std::string local = "world/estimate/map/local/0_0_0";
     const std::string global = "world/estimate/map/global/submap_7/0_0_0";
-    Wait([&] { return Count(local) == 1 && Count(global) == 1; });
+    const std::string trajectory = "world/estimate/map/global/submap_7/trajectory";
+    Wait([&] { return Count(local) == 1 && Count(global) == 1 && Count(trajectory) == 1; });
     for (int i = 1; i <= 10; ++i) {
       pose.linear() = Eigen::AngleAxisd(i * .01, Eigen::Vector3d::UnitZ())
                           .toRotationMatrix();
       pose.translation().x() = i * .1;
       const auto previous = Count("world/estimate/map/local");
       Require(vis.LogMap(cloud, pose));
-      Require(vis.LogSubmaps({{7, state.timestamp_, pose, cloud}}));
+      Require(vis.LogSubmaps({{7, state.timestamp_, pose, cloud, keyframes}}));
       Wait([&] { return Count("world/estimate/map/local") > previous; });
     }
-    Require(Count(local) == 1 && Count(global) == 1);
+    Require(Count(local) == 1 && Count(global) == 1 && Count(trajectory) == 1);
     inject_timeout = true;
     state.timestamp_ += 1'000'000'000;
     Require(vis.LogStates({{state.timestamp_, state}}));
-    Wait([&] { return failures > 0; });
+    Wait([&] { return failures > 0 && vis.status().flush_timeouts > 0; });
     Require(vis.enabled());
     Require(vis.status().flush_timeouts > 0 && !vis.status().failed);
     // 断流期间输入继续到达，保留最新地图/位姿，不永久关闭输出线程。
     pose.translation().y() = 3;
-    Require(vis.LogMap(cloud, pose));
-    Require(vis.LogSubmaps({{7, state.timestamp_, pose, cloud}}));
+    auto changed_cloud = std::make_shared<PointCloud::PclCloud>(*cloud);
+    changed_cloud->push_back(pcl::PointXYZI(3, 3, 3, 1));
+    auto changed_keyframes = std::make_shared<std::vector<DisplayPose>>(*keyframes);
+    changed_keyframes->push_back({
+        state.timestamp_, {2, 0, 0}, Eigen::Quaterniond::Identity()});
+    Require(vis.LogMap(changed_cloud, pose));
+    Require(vis.LogSubmaps({{7, state.timestamp_, pose, changed_cloud, changed_keyframes}}));
     for (int i = 0; i < 50; ++i) {
       state.timestamp_ += 50'000'000;
       state.nominal_state_.set_p(Eigen::Vector3d(i, 0, 0));
@@ -118,7 +128,8 @@ int main(int argc, char** argv) {
     Require(vis.enabled());
     inject_timeout = false;
     Wait([&] {
-      return recovered_flushes > 0 && Count(local) >= 2 && Count(global) >= 2;
+      return recovered_flushes > 0 && Count(local) >= 3 && Count(global) >= 3 &&
+             Count(trajectory) >= 3;
     });
     Require(vis.enabled());
     const int before_clear = Count(global);

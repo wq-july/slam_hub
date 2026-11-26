@@ -4,6 +4,8 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "common/sample_statistics.hpp"
+
 namespace SLAM::Localization {
 
 bool NeighborhoodCovarianceOptions::IsValid() const {
@@ -21,20 +23,15 @@ std::optional<NeighborhoodCovariance> EstimateNeighborhoodCovariance(
   if (points.size() < options.min_points) return std::nullopt;
   // 在局部原点附近累计，避免大世界坐标下二阶矩相减造成精度损失。
   const Eigen::Vector3d origin = points.front();
-  Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+  SampleStatistics<3, CovarianceMode::kFull> statistics;
   for (const auto& point : points) {
     if (!point.allFinite()) return std::nullopt;
-    mean += point - origin;
+    statistics.Add(point - origin);
   }
-  mean /= static_cast<double>(points.size());
   NeighborhoodCovariance result;
-  result.centroid = origin + mean;
+  result.centroid = origin + statistics.Mean();
   result.point_count = points.size();
-  for (const auto& point : points) {
-    const Eigen::Vector3d delta = (point - origin) - mean;
-    result.covariance.noalias() += delta * delta.transpose();
-  }
-  result.covariance /= static_cast<double>(points.size());
+  result.covariance = statistics.Covariance(StatisticsNormalization::kPopulation);
   if (!result.centroid.allFinite() || !result.covariance.allFinite())
     return std::nullopt;
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(result.covariance);

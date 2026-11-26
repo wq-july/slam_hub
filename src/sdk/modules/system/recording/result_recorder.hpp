@@ -31,6 +31,8 @@ class ResultRecorder {
                    std::shared_ptr<const PointCloud::PclCloud> local_cloud);
   bool LogSubmap(SubmapUpdate submap);
   bool LogGnssDiagnostics(const GnssDiagnostics& diagnostics);
+  bool FinalizeMap(SubmapGraph graph, const MappingConfig& mapping);
+  static bool RefineRecordedMap(const std::string& session_directory);
   bool EndSession();
   // 排空队列、补写最后的位姿和地图，失败返回 false；可重复调用。
   bool Stop();

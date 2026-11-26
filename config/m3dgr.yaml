@@ -5,7 +5,6 @@ schema_version: 1
 lio:
   static_duration_s: 5.0
   window_duration_s: 5.0
-  max_keyframes: 40
   keyframe_interval_s: 0.125
   voxel_size_m: 0.2
   max_points: 2000
@@ -20,8 +19,6 @@ lio:
   accel_walk_floor: 0.001
 # Initialization uses valid GNSS position/velocity; RTK fixed is not required.
 gnss_initialization:
-  min_speed_mps: 1.0  # 仅 gnss 模式：用 ENU 速度确定航向；window 模式不使用速度航向。
-  max_angular_speed_rad_s: 0.35
   position_std_m: [3.0, 3.0, 5.0]  # Fallback 1-sigma priors, NOT receiver accuracy.
   velocity_std_mps: [0.5, 0.5, 0.5]
   roll_pitch_std_rad: 0.1  # Start level with uncertainty; no static DR calibration.
@@ -35,7 +32,6 @@ gnss_initialization:
   min_good_samples: 5
   min_good_duration_s: 0.5
   max_gnss_gap_s: 1.0
-  max_imu_time_offset_s: 0.02
 # Continuous-time noise densities; zeros are uncalibrated placeholders.
 # gyro: rad/s/sqrt(Hz), accel: m/s^2/sqrt(Hz)
 # bias random walks: (rad/s)/sqrt(s), (m/s^2)/sqrt(s)

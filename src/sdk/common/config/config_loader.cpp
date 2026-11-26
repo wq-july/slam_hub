@@ -80,12 +80,13 @@ LocalizationConfig LoadConfig(const std::string& file_path) {
   if (const auto node = root["lio"]) {
     if (!node.IsMap()) throw std::runtime_error("lio must be a map");
     auto& options = config.lio;
+    options.enable_initialization_optimization =
+        node["enable_initialization_optimization"].as<bool>(
+            options.enable_initialization_optimization);
     options.static_duration_s =
         node["static_duration_s"].as<double>(options.static_duration_s);
     options.window_duration_s =
         node["window_duration_s"].as<double>(options.window_duration_s);
-    options.max_keyframes =
-        node["max_keyframes"].as<std::size_t>(options.max_keyframes);
     options.keyframe_interval_s =
         node["keyframe_interval_s"].as<double>(options.keyframe_interval_s);
     options.redeskew_each_iteration = node["redeskew_each_iteration"].as<bool>(
@@ -156,26 +157,16 @@ LocalizationConfig LoadConfig(const std::string& file_path) {
     if (!node.IsMap())
       throw std::runtime_error("gnss_initialization must be a map");
     auto& options = config.gnss_initialization;
-    if (const auto reference = node["static_reference_lla"]) {
-      if (!reference.IsSequence() || reference.size() != 3)
-        throw std::runtime_error(
-            "gnss_initialization.static_reference_lla must contain 3 values");
-      options.static_reference_lla =
-          Eigen::Vector3d(reference[0].as<double>(), reference[1].as<double>(),
-                          reference[2].as<double>());
-      options.static_reference_height_is_ellipsoidal =
-          node["static_reference_height_is_ellipsoidal"].as<bool>(true);
-    }
-    options.min_speed = node["min_speed_mps"].as<double>(options.min_speed);
-    const double heading_duration = node["heading_duration_s"].as<double>(1.0);
-    if (!std::isfinite(heading_duration) || heading_duration < 0 ||
-        heading_duration > 10)
-      throw std::runtime_error(
-          "heading_duration_s must be within 0 to 10 seconds");
-    options.heading_duration_ns =
-        uint64_t(std::llround(heading_duration * 1e9));
-    options.max_angular_speed =
-        node["max_angular_speed_rad_s"].as<double>(options.max_angular_speed);
+    options.heading_min_speed_mps =
+        node["heading_min_speed_mps"].as<double>(options.heading_min_speed_mps);
+    options.heading_max_angular_speed_rad_s =
+        node["heading_max_angular_speed_rad_s"].as<double>(
+            options.heading_max_angular_speed_rad_s);
+    if (!std::isfinite(options.heading_min_speed_mps) ||
+        options.heading_min_speed_mps < 0 ||
+        !std::isfinite(options.heading_max_angular_speed_rad_s) ||
+        options.heading_max_angular_speed_rad_s <= 0)
+      throw std::runtime_error("Invalid GNSS initialization heading limits");
     options.roll_pitch_std =
         node["roll_pitch_std_rad"].as<double>(options.roll_pitch_std);
     options.gyro_bias_std =
@@ -194,19 +185,15 @@ LocalizationConfig LoadConfig(const std::string& file_path) {
         options.min_good_duration_ns * 1e-9);
     const double gap =
         node["max_gnss_gap_s"].as<double>(options.max_gnss_gap_ns * 1e-9);
-    const double imu_offset = node["max_imu_time_offset_s"].as<double>(
-        options.max_imu_time_offset_ns * 1e-9);
     if (samples < 1 || samples > 10000 || satellites < 0 || satellites > 256 ||
         !std::isfinite(duration) || duration < 0 || duration > 60 ||
-        !std::isfinite(gap) || gap <= 0 || gap > 60 ||
-        !std::isfinite(imu_offset) || imu_offset < 0 || imu_offset > 0.1)
+        !std::isfinite(gap) || gap <= 0 || gap > 60)
       throw std::runtime_error(
           "Invalid GNSS initialization sample/count/time limits");
     options.min_good_samples = samples;
     options.min_satellites = satellites;
     options.min_good_duration_ns = uint64_t(std::llround(duration * 1e9));
     options.max_gnss_gap_ns = uint64_t(std::llround(gap * 1e9));
-    options.max_imu_time_offset_ns = uint64_t(std::llround(imu_offset * 1e9));
     if (const auto statuses = node["allowed_statuses"]) {
       if (!statuses.IsSequence())
         throw std::runtime_error("allowed_statuses must be a sequence");
@@ -233,9 +220,6 @@ LocalizationConfig LoadConfig(const std::string& file_path) {
       }
     }
   }
-  if (!config.gnss_initialization.IsValid())
-    throw std::runtime_error(
-        "Invalid GNSS initialization thresholds or priors");
   if (const auto node = root["gnss_position"]) {
     if (!node.IsMap()) throw std::runtime_error("gnss_position must be a map");
     auto& options = config.gnss_position;
@@ -277,7 +261,7 @@ LocalizationConfig LoadConfig(const std::string& file_path) {
             "IMU noise densities must have finite nonnegative squares");
   }
   config.enable_image = root["enable_image"].as<bool>(false);
-  config.enable_lidar = root["enable_lidar"].as<bool>(false);
+  config.enable_lidar = root["enable_lidar"].as<bool>(config.enable_lidar);
   config.enable_gnss = root["enable_gnss"].as<bool>(config.enable_gnss);
   config.image_compressed = root["image_compressed"].as<bool>(true);
   config.wheel_format =
@@ -397,6 +381,7 @@ LocalizationConfig LoadConfig(const std::string& file_path) {
     if (!node.IsMap()) throw std::runtime_error("recording must be a map");
     auto& r = config.recording;
     r.enabled = node["enabled"].as<bool>(r.enabled);
+    r.refine_map_on_exit = node["refine_map_on_exit"].as<bool>(r.refine_map_on_exit);
     r.directory = node["directory"].as<std::string>(r.directory);
     r.map_voxel_size_m =
         node["map_voxel_size_m"].as<double>(r.map_voxel_size_m);
@@ -519,6 +504,12 @@ LocalizationConfig LoadConfig(const std::string& file_path) {
         node["graph_period_s"].as<double>(options.graph_period_s);
     options.gnss_period_s =
         node["gnss_period_s"].as<double>(options.gnss_period_s);
+    options.loop_closure_enabled =
+        node["loop_closure_enabled"].as<bool>(options.loop_closure_enabled);
+    options.loop_search_radius_m =
+        node["loop_search_radius_m"].as<double>(options.loop_search_radius_m);
+    options.loop_min_time_s =
+        node["loop_min_time_s"].as<double>(options.loop_min_time_s);
     options.relative_position_std_m =
         node["relative_position_std_m"].as<double>(
             options.relative_position_std_m);

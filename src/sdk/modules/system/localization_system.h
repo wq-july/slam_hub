@@ -2,6 +2,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -26,8 +27,8 @@ class LocFrontEnd;
 class ReferenceProjector;
 class ResultRecorder;
 struct Observation;
-template <typename T>
-class TimestampQueue;
+template <typename T, template <typename...> class Container>
+class TimeBuffer;
 
 // SDK 入口：调度图像和点云预处理，并持有定位前端。
 class LocSystem {
@@ -62,7 +63,7 @@ class LocSystem {
 
   // 与前端共享同一个线程安全队列；只应有一个消费者。
   // 外部观测模型统一使用 ENU。
-  std::shared_ptr<TimestampQueue<Observation>> observation_queue() const {
+  std::shared_ptr<TimeBuffer<Observation, std::multimap>> observation_queue() const {
     return observation_queue_;
   }
 
@@ -71,7 +72,7 @@ class LocSystem {
   std::shared_ptr<ReferenceProjector> reference_projection_;
   std::shared_ptr<Visualizer> visualizer_;
   std::shared_ptr<ResultRecorder> recorder_;
-  std::shared_ptr<TimestampQueue<Observation>> observation_queue_;
+  std::shared_ptr<TimeBuffer<Observation, std::multimap>> observation_queue_;
   std::unique_ptr<LocFrontEnd> loc_frontend_;
   mutable std::mutex image_mutex_;
   // 串行保护图像与点云预处理，不阻塞滤波状态递推。

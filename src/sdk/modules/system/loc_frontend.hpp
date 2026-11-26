@@ -15,10 +15,9 @@
 #include "common/sensor/imu.hpp"
 #include "common/state.hpp"
 #include "common/thread_base.hpp"
-#include "common/timestamp_queue.hpp"
+#include "common/time_buffer.hpp"
 #include "modules/filter/filter.hpp"
 #include "modules/gnss/gnss_processor.hpp"
-#include "modules/imu/imu_history.hpp"
 #include "modules/imu/stationary_detector.hpp"
 #include "modules/lidar/lidar_worker.hpp"
 #include "modules/map/map_worker.hpp"
@@ -28,13 +27,13 @@ namespace SLAM {
 namespace Localization {
 
 class Visualizer;
-class Initializer;
+class Initialization;
 class ResultRecorder;
 
 class LocFrontEnd : ThreadBase {
  public:
   explicit LocFrontEnd(
-      std::shared_ptr<TimestampQueue<Observation>> observations = nullptr,
+      std::shared_ptr<TimeBuffer<Observation, std::multimap>> observations = nullptr,
       std::shared_ptr<Visualizer> visualizer = nullptr,
       std::shared_ptr<ResultRecorder> recorder = nullptr);
   // 删除掉拷贝构造函数
@@ -49,7 +48,7 @@ class LocFrontEnd : ThreadBase {
   bool SetCan(const Can& can);
   std::optional<GnssDiagnostics> gnss_diagnostics() const;
 
-  // 仅返回联合初始化通过后的 ENU 状态；未收敛初值使用 BootstrapState()。
+  // 仅返回完成初始化的 ENU 状态。BootstrapState() 用于查看内部种子。
   std::optional<SensorState> state() const;
   std::optional<SensorState> BootstrapState() const;
   std::optional<SensorState> StateAt(uint64_t timestamp) const;
@@ -74,6 +73,7 @@ class LocFrontEnd : ThreadBase {
   void ProcessStationary();
   void ApplyNavigationCorrection(const NominalState& before,
                                  std::optional<MapGnssFix> fix = {});
+  bool StartInitialization();
   void ResetEstimation();
   void PublishStates(bool force = false);
   void ReportUpdate(ObservationType type, uint64_t timestamp,
@@ -93,7 +93,7 @@ class LocFrontEnd : ThreadBase {
   std::unique_ptr<WheelProcessor> wheel_processor_;
   StationaryDetector& stationary_detector_ = StationaryDetector::GetInstance();
   bool owns_stationary_detector_ = false;
-  std::unique_ptr<Initializer> initializer_;
+  std::unique_ptr<Initialization> initializer_;
   bool stationary_ = false;
   uint64_t zupt_time_ = 0, last_submap_output_ = 0;
   std::optional<GnssDiagnostics> gnss_diagnostics_;
@@ -103,14 +103,13 @@ class LocFrontEnd : ThreadBase {
   uint64_t displayed_map_revision_ = 0;
   std::map<uint64_t, SubmapUpdate> display_submap_updates_;
   std::optional<uint64_t> displayed_map_time_;
-  std::shared_ptr<TimestampQueue<Observation>> observation_queue_;
-  TimestampQueue<Observation> graph_observation_queue_{20'000};
+  std::shared_ptr<TimeBuffer<Observation, std::multimap>> observation_queue_;
 
   LocalizationConfig config_;
   // 各路输入独立维护时间顺序。
   std::mutex imu_input_mutex_, gnss_input_mutex_, wheel_input_mutex_,
       cloud_input_mutex_;
-  ImuHistory imu_history_;
+  TimeBuffer<Imu, std::deque> imu_history_{100'000};
   std::deque<Can> wheel_inputs_;
   std::optional<uint64_t> last_received_imu_ts_, last_received_gnss_ts_;
   std::optional<uint64_t> last_received_wheel_ts_, last_received_cloud_ts_;

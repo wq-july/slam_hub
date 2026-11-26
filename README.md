@@ -102,18 +102,16 @@ OAK 平移为 `[0.364263,0,0.0044]`。Indoor 先换到 EPSON 原点，再做相�
 INS 航向变化约 -1.154 rad；相邻 INS 姿态差分与 IMU Z 角速度的回归比例约 0.999，
 不支持存在 57.3 倍单位错误。RPY yaw 显示采用连续展开，不能把 ±180° 边界当作瞬时角速度。
 
-启用激光时使用 IMU、激光和 GNSS 联合初始化，关闭激光时使用运动 GNSS 初始化。
-`LocFrontEnd` 持有 `Initializer`，`GnssProcessor` 构造观测，初始化器用 GNSS 和 IMU 准备初值并在后台求解滑窗。
+系统使用 IMU、激光和 GNSS 联合初始化，需要启用激光输入。
+`LocFrontEnd` 持有 `Initialization`，`GnssProcessor` 构造观测，初始化器用两帧 GNSS 位置启动滤波，从静止末帧收集数据并在后台进行联合优化。
 静止 GNSS 固定地理原点，IMU 提供倾角和零偏种子。运动 GNSS 提供航向和速度信息，初始化器在优化和历史回放通过后交接正式位姿和地图。
 `Observation` 只携带测量及线性化模型，不包含初始化函数。INS 参考不进入初始化或滤波链路。
 
-联合初始化优先使用 GPSFix 速度提供航向初值，速度缺失时使用合格直行区间的位置差分。运动航向初始化时假设车辆前进且侧滑较小。
+两帧 GNSS 位置差分提供航向初值，合格的 GPSFix 速度用于滤波和图优化。差分航向假设车辆前进且侧滑较小。
 `gnss_initialization` 控制初始化条件及先验：
 
 ```yaml
 gnss_initialization:
-  min_speed_mps: 1.0
-  max_angular_speed_rad_s: 0.35
   position_std_m: [3.0, 3.0, 5.0]
   velocity_std_mps: [0.5, 0.5, 0.5]
   roll_pitch_std_rad: 0.1
@@ -127,16 +125,14 @@ gnss_initialization:
   min_good_samples: 5
   min_good_duration_s: 0.5
   max_gnss_gap_s: 1.0
-  max_imu_time_offset_s: 0.02
 ```
 
-需要有效经纬高、ENU 速度、允许的定位状态、合格的位置/速度标准差以及时间对齐的 IMU。
-默认要求至少 6 颗卫星、5 个连续合格样本且持续至少 0.5 秒，超过 1 秒的 GNSS 间隔重新计数。
+GNSS 位置观测需要有效经纬高、允许的定位状态和合格的报告标准差。航向种子优先使用合格的 ENU 速度，缺少速度时用位置差分。
+上面的配置要求至少 6 颗卫星、5 个连续合格样本且持续至少 0.5 秒，超过 1 秒的 GNSS 间隔重新计数。
 航向由 `atan2(v_north, v_east)` 获取，并传播 EN 速度标准差得到航向不确定度；默认不超过 10°。
 速度门限 1 m/s 只是下限，使用 0.5 m/s 的速度标准差先验时，航向门限还要求更高的速度。
-无效定位或质量下降会清除连续质量统计；只有当前帧满足条件且状态有效后才设置固定原点。
-IMU 不外推，不跨越超过 100 ms 的缺口；初值时刻的角速度不得超过 0.35 rad/s。
-当前 Urban01 数据在这些默认条件下约第 113 秒提交初始化，停车阶段不设置世界原点。
+无效定位或质量下降会清除运动阶段的连续质量统计。静止阶段可用合格的 GNSS 固定地理原点。
+IMU 不外推，不跨越超过 100 ms 的缺口。构造运动航向种子时，角速度不得超过配置门限。
 
 SDK 中的 SINGLE 是当前 GPSFix 普通 FIX 的保守映射，并不证明底层接收机全程为单点解。
 当前消息没有明确的 RTK 浮点/固定类型，默认通过状态白名单和精度门限兼容该输入。
@@ -153,7 +149,7 @@ SDK 中的 SINGLE 是当前 GPSFix 普通 FIX 的保守映射，并不证明底�
 GNSS 未到达、没有速度、质量或运动条件不满足时保持等待，没有 DR 回退。
 NavSatFix 本身不提供速度，需要另行接入带 ENU 速度的 GNSS 源。
 Indoor01 没有 GNSS，当前不会自行初始化。
-关闭 `gnss_position.enabled` 只关闭后续位置融合，不影响独立的 GNSS 初始化。
+关闭 `gnss_position.enabled` 只关闭后续位置融合，联合初始化仍使用 GNSS。
 
 OBD 为无方向的速度大小，算法 FLU 的纵向轴为 `[1,0,0]`，基本模型是
 `k_w * abs(axis^T R_wb^T v_w)`，尺度作为在线状态估计，雅可比随预测速度的符号变化。它不能独立判断倒车，零速附近不可微，
@@ -167,7 +163,7 @@ NavINST 默认开启 `vehicle_constraints`。采用固定轮轴车辆的软约�
 或放宽该约束。SDK 默认关闭，旧 M3DGR 配置保持原有单维轮速模型。
 当前模型通过正向/倒车两分支的全 16 列数值雅可比检查。`wheel_speed_scale` 是在线尺度的初值，
 `wheel_speed_scale_std/wheel_speed_scale_walk` 控制先验和随机游走。零速时尺度不可观，模型保留零速一致性。
-静止检测只输入 IMU，按时间戳提供状态。前端在 IMU 判为静止且融合速度足够低时施加零速度观测，并降低等效 GNSS 信息率。详见 [静止检测、子图和杆臂诊断](docs/stationary_submaps.md)。
+静止检测只输入 IMU，按时间戳提供状态。前端在 IMU 判为静止且融合速度足够低时施加零速度观测。详见 [静止检测、子图和杆臂诊断](docs/stationary_submaps.md)。
 
 Urban IMU 白噪声密度取论文 KVH 指标并换成 SI；偏置随机游走没有伪造为 bias stability。
 Indoor 未公布的加速度噪声保留未标定值，后续仍需标定。
@@ -373,12 +369,8 @@ IMU 加速度为 m/s²，角速度为 rad/s。`SetOdom` 调用 `adapter::ToCan`�
 当前 SDK 只使用两轮平均值；此映射不重建独立轮速，沿用车体前向近似 IMU x 轴、忽略杆臂的模型。
 
 GNSS 的 `measurement_time` 与 IMU 的 `meas_ts_ns` 均为纳秒，必须使用相同时间基准。
-`SetGnss` 在当前帧时刻查找相邻 IMU，线性插值加速度和角速度；同时间戳直接使用原始 IMU，
-超过 100 ms 的插值区间不用于初始化。GNSS 略超前最新 IMU 时，以最新实际 IMU 为初值时刻，
-利用 GNSS 速度反向对齐位置、角速度对齐姿态，并传播位置/速度协方差；不外推 IMU。
-允许超前范围由 `max_imu_time_offset_s` 控制，默认 20 ms，设置为 0 可禁止此近似。
-没有可用 IMU 或超出范围时跳过当前 GNSS，后续 IMU 不会触发这帧的初始化，等待下一帧 GNSS。
-初始化使用的 GNSS 不会再作为位置观测重复融合。IMU 缓存按回滚历史保留必要端点。
+GNSS 输入等待 IMU 覆盖测量时刻，联合初始化按观测时间对齐 IMU。同时间戳直接使用原始 IMU，
+需要插值时取前后样本，超过 100 ms 的缺口不做插值。图窗口之后的 GNSS 观测在滤波交接时按时间回放。
 
 `Predictor` 只负责状态和协方差递推，不再提供 `Init`。通过 `SetState(sensor_state)`，或 `SetState(nominal_state, covariance, imu)` 同时设置名义状态、16×16 误差协方差和起始 IMU；状态时间戳必须与起始 IMU 一致，观测更新后也可重新设置。`Predict(imu)` 默认使用两端测量的中值积分；`Predict(imu, Predictor::IntegrationMethod::kRK4)` 对位置、速度和四元数联合进行 RK4 积分，假设区间内 IMU 线性变化。两种方法均保持名义零偏和轮速参数不变。输入加速度按比力处理，重力使用状态携带的 ENU 地理模型值。
 
@@ -399,7 +391,7 @@ SDK `meas_ts_ns` 始终为纳秒，PCL `cloud.header.stamp` 按 PCL 约定使用
 
 `LatestImage()` 返回原始图像，`LatestPointCloud()` 返回组帧后的最新点云窗口，两者都是完整数据的共享只读快照。
 快照读取各自独立加锁，不进入滤波观测队列，不依赖 GNSS 初始化或可视化是否启用。
-`enable_image/enable_lidar` 控制 ROS 订阅，三个数据集配置均已开启；图像和点云采用 SensorDataQoS、深度 1，
+`enable_image` 控制图像订阅，激光雷达是联合初始化的必需输入。图像和点云采用 SensorDataQoS、深度 1，
 压力下优先最新帧。IMU、轮速和 GNSS 的估计器输入不受显示降采样影响。
 构建依赖 PCL common 和 filters 组件，Ubuntu 可执行 `sudo apt-get install --no-install-recommends libpcl-dev`。
 
@@ -493,8 +485,8 @@ SDK 的 `SetImage()` / `SetPointCloud()` 支持并发调用，输入队列由系
 ```yaml
 lio:
   static_duration_s: 5.0
-  window_duration_s: 30.0
-  max_keyframes: 96
+  enable_initialization_optimization: false
+  window_duration_s: 1.0
   keyframe_interval_s: 0.125
   voxel_size_m: 0.2
   max_points: 2000
@@ -508,16 +500,14 @@ lio:
 五秒静止提供重力对齐、零速度和陀螺零偏初值，加速度零偏由平均比力与正常重力给出粗略种子。
 `static_accel_std_limit` 是三轴标准差合成范数，单位 m/s²；Urban01 首五秒约 0.20，
 对应配置设为 0.25，不能把发动机振动当成传感器完全静止无噪声。
-`state()`/`StateAt()` 只返回联合初始化通过后的 ENU 状态；`BootstrapState()` 提供尚未收敛的 ENU 初值，用于诊断。原 `LocalState()`/`EnuFromLio()` 和位置轨迹 SVD 初始化已移除。
-INS 使用共同地理原点，初始化前的完整 INS 轨迹也保留；正式定位和地图在联合优化成功后发布，无 100m 等待。
+`state()`/`StateAt()` 只返回初始化通过后的 ENU 状态。`BootstrapState()` 用于查看初始化器内部状态。
+INS 使用共同地理原点，并保留初始化前的完整轨迹。正式定位和地图在 ENU 交接后发布。
 
 静止时 GNSS 质量合格且持续满足 `min_good_samples` / `min_good_duration_s` 后一次提交原点；原点不会随 GNSS 漂移移动，IMU 初始位置保留天线杆臂。
-Urban01 允许 SINGLE，位置质量门限 `[5,5,10] m`。航向种子默认要求水平速度至少 5m/s、去零偏角速度不超过 0.05rad/s、连续合格运动 1s，并检查速度和方向不确定度。
-GPSFix 速度在初始化期间同时用于航向初值和带杆臂的 ENU 速度观测。接收机速度缺失时，采用具有足够位移、信噪比且转动较小的区间位置差分，方向按 IMU 相对旋转输送到观测时刻。航向初值假设车辆向前且侧滑较小。
-不再要求 50m 轨迹跨度。单独得到航向不表示初始化成功，仍须有 IMU、激光和 GNSS 联合图优化通过。
+Urban01 允许 SINGLE，位置质量门限 `[5,5,10] m`。差分航向使用低角速度、向前运动时的不重叠 GNSS 位置对。第一对给出航向初值，后续将差分方向和终点位置联合更新。航向一致后，对近期激光扫描去畸变并开始建图。该路径使用 GNSS 位置，可在没有接收机速度时运行。
 
-`Initializer` 在一个线程中顺序准备窗口、求解因子图和回放。它先读取静止统计，再用运动 GNSS 位置、速度和 IMU 相对旋转生成各顶点的同刻初值。求解期间各传感器继续构造观测，公共队列保留后续观测，激光线程保留待处理的原始扫描。求解成功后从图末节点启动滤波器，按时间回放后续 IMU 和观测，再交给前端。
-静止阶段流式估计三路传感器的散布。IMU 检出运动或 GNSS 提供起步速度后记录起步时刻。Urban01 配置收集至少 30 秒，图窗口保留最近 30 秒内至多 96 个 GNSS 同刻节点和激光关键帧。首节点的倾角、速度和零偏使用种子先验，静止锚点滑出后解除零速度先验。
+`Initialization` 在一个线程中顺序准备窗口、求解因子图和回放。它先读取静止统计，再用运动 GNSS 位置、速度和 IMU 相对旋转生成各顶点的同刻初值。求解期间各传感器继续构造观测，公共队列保留后续观测，激光线程保留待处理的原始扫描。求解成功后从图末节点启动滤波器，按时间回放后续 IMU 和观测，再交给前端。
+静止阶段流式估计三路传感器的散布。静止检测器记录首次静转动的 IMU 时间戳，GNSS 和 LiDAR 按测量时间区分初始化阶段。世界 ENU 原点就绪后，合格 GNSS 位置在静止和运动时都进入观测队列。开启图优化时，Urban01 使用最近 1 秒的图窗口，并等待窗内出现可靠的 GNSS 速度航向。每个 GNSS 或 LiDAR 测量时刻建一个顶点，同刻共享。静止末帧的倾角和零偏先验通过 IMU 传播到窗口起点。
 
 求解器以 ENU 状态建立 IMU 预积分、零偏游走、帧间 GICP 和含杆臂的 GNSS 位置与速度残差。
 `lio.structural_gravity_enabled` 启用竖直立面提供的重力方向观测。静止时在 IMU 系点云中聚类平面法线，至少两个方向分离充分的法线组、且连续三帧一致时，给出静止倾角和加计零偏初值。运动时在去畸变后的点云中提取同类约束，加入初始化图和正常滤波。正常滤波的结构观测至多 2 Hz，角度共同噪声下限由 `structural_gravity_std_deg` 设置，默认 0.75°。单面墙、近乎平行或不满足一致性的结构继续采用 IMU 初值。方向筛选使用 `structural_gravity_max_angle_deg`，默认 20°。建筑立面竖直度及旋转外参精度决定这一观测的系统误差，yaw 仍由运动 GNSS 确定。
@@ -690,8 +680,8 @@ if (obs.IsValidFor(prior)) {
 
 `LocSystem::SetCan` 提交原始轮速/脉冲数据，前端主线程通过 `WheelProcessor` 将左右后轮速度取平均并构造 `kWheelSpeed` 观测。`wheel_speed_axis` 指定 IMU 系中的车体前向轴。令 `u=axis^T R_wb^T v_w`，有符号模型为 `h=k_w*u`，无方向 OBD 为 `h=k_w*|u|`。对应速度/姿态雅可比乘以尺度和速度分支符号，新增 `H_k=u`（无符号取 `|u|`）。噪声为 `R=wheel_speed_std_dev²`。旧 M3DGR 配置保留 X 前向和 `0.1 m/s` 的占位标准差；NavINST 使用 FLU X 前向、无方向速度和 `0.3 m/s` 的初始调参值。NavINST 可联合车辆侧/竖向软约束；两者尚未精确建模后轴到 IMU 的杆臂。
 
-系统和前端共享 `common/timestamp_queue.hpp` 中的 `TimestampQueue<Observation>`，底层使用 `std::multimap`。
-该通用有界容器按调用者传入的纳秒时间戳排序。观测输入队列容量为 1000 条，超出容量时淘汰最早的条目。
+系统和前端共享 `TimeBuffer<Observation, std::multimap>` 观测队列。前端的原始 IMU 历史使用同一个模板，声明为 `TimeBuffer<Imu, std::deque>`。
+`common/time_buffer.hpp` 按整数纳秒排序，查询返回样本快照。IMU 按递增时间追加，观测支持乱序插入。两个容器都按条数淘汰最早的条目，观测输入队列容量为 1000 条。
 前端入口用各路独立的锁检查原始传感器时间戳严格递增。GNSS 与激光处理器各自持有原始数据队列，前端持有共享 IMU 历史和轮速输入队列。
 前端主线程先安装初始化结果，再消费新 IMU，然后逐条取出 IMU 已覆盖时刻的观测并调用 `Filter::Update`。
 时间超前的观测留在输入队列，等待后续 IMU；没有新观测时状态也随 IMU 持续推进。
@@ -709,7 +699,7 @@ if (obs.IsValidFor(prior)) {
 
 前端滤波器保留最近 256 帧原始 IMU，最早一帧对应的后验作为回放基准，随后保留其余状态和原始观测。
 前端共享 IMU 历史上限为 100000 帧，供初始化取样和激光去畸变。
-超过 100 ms 的 IMU 缺口或历史递推出现数值失败时，清除滤波状态并等待新的 GNSS 初始化，
+超过 100 ms 的 IMU 缺口或历史递推出现数值失败时，清除滤波状态并重新进行联合初始化，
 保留固定世界原点及过程噪声；不发布部分重算、部分旧值的混合历史。普通观测拒绝保持对应时刻的先验。
 
 `LocSystem::state()` 返回最新已处理 IMU 时刻的独立状态快照，`StateAt(t)` 查询已保存时刻的状态。

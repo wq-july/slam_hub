@@ -5,37 +5,15 @@
 #include <iterator>
 
 namespace SLAM::Localization {
-void ImuStatistics::Add(const Imu& imu) {
-  const Eigen::Vector3d da = imu.acc - acc, dg = imu.gyr - gyro;
-  ++count;
-  acc += da / count;
-  gyro += dg / count;
-  acc_m2 += da.cwiseProduct(imu.acc - acc);
-  gyro_m2 += dg.cwiseProduct(imu.gyr - gyro);
-}
-void ImuStatistics::Remove(const Imu& imu) {
-  if (count <= 1) {
-    *this = {};
-    return;
-  }
-  const Eigen::Vector3d da = imu.acc - acc, dg = imu.gyr - gyro;
-  --count;
-  acc -= da / count;
-  gyro -= dg / count;
-  acc_m2 = (acc_m2 - da.cwiseProduct(imu.acc - acc)).cwiseMax(0.);
-  gyro_m2 = (gyro_m2 - dg.cwiseProduct(imu.gyr - gyro)).cwiseMax(0.);
-}
-Eigen::Vector3d ImuStatistics::AccelVariance() const {
-  if (count < 2) return Eigen::Vector3d::Zero();
-  return (acc_m2 / (count - 1)).cwiseMax(0.);
-}
-Eigen::Vector3d ImuStatistics::GyroVariance() const {
-  if (count < 2) return Eigen::Vector3d::Zero();
-  return (gyro_m2 / (count - 1)).cwiseMax(0.);
-}
 namespace {
 constexpr uint64_t kMaxImuGapNs = 100'000'000;
 constexpr size_t kMaxStates = 100000;
+
+SampleStatistics<6>::Vector ImuSample(const Imu& imu) {
+  SampleStatistics<6>::Vector sample;
+  sample << imu.acc, imu.gyr;
+  return sample;
+}
 }  // namespace
 StationaryDetector& StationaryDetector::GetInstance() {
   static StationaryDetector detector;
@@ -57,6 +35,7 @@ void StationaryDetector::Stop() {
   states_.clear();
   imu_statistics_ = {};
   stationary_statistics_.reset();
+  startup_statistics_.reset();
 }
 void StationaryDetector::Reset() {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -64,6 +43,7 @@ void StationaryDetector::Reset() {
   states_.clear();
   imu_statistics_ = {};
   stationary_statistics_.reset();
+  startup_statistics_.reset();
 }
 bool StationaryDetector::Ready() const {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -80,6 +60,14 @@ StationaryDetector::LastStationaryStatistics() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return stationary_statistics_;
 }
+std::optional<ImuStaticStatistics> StationaryDetector::StartupStatistics() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return startup_statistics_ ? startup_statistics_ : stationary_statistics_;
+}
+std::optional<uint64_t> StationaryDetector::FirstMotionTime() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return startup_statistics_ ? startup_statistics_->motion_begin : std::nullopt;
+}
 void StationaryDetector::AddImu(const Imu& imu) {
   if (!imu.acc.allFinite() || !imu.gyr.allFinite()) return;
   std::lock_guard<std::mutex> lock(mutex_);
@@ -91,32 +79,38 @@ void StationaryDetector::AddImu(const Imu& imu) {
     imus_.clear();
     imu_statistics_ = {};
     stationary_statistics_.reset();
+    startup_statistics_.reset();
   }
   imus_.emplace_back(imu);
-  imu_statistics_.Add(imu);
+  imu_statistics_.Add(ImuSample(imu));
   if (imus_.size() > kWindowSamples) {
-    imu_statistics_.Remove(imus_.front());
+    imu_statistics_.Remove(ImuSample(imus_.front()));
     imus_.pop_front();
   }
   const auto& stats = imu_statistics_;
+  const auto& mean = stats.Mean();
+  const auto variance = stats.Variance(StatisticsNormalization::kPopulation);
   const double acc_std_limit = config_.accel_std_limit_mps2;
   const double gyro_std_limit = config_.gyro_std_limit_rad_s;
   const bool ready = imus_.size() == kWindowSamples;
   const bool quiet =
-      ready && stats.acc_m2.sum() / stats.count <= acc_std_limit * acc_std_limit &&
-      stats.gyro_m2.sum() / stats.count <= gyro_std_limit * gyro_std_limit &&
-      stats.gyro.norm() <= config_.gyro_mean_limit_rad_s &&
-      std::abs(stats.acc.norm() - gravity_) <=
+      ready && variance.head<3>().sum() <= acc_std_limit * acc_std_limit &&
+      variance.tail<3>().sum() <= gyro_std_limit * gyro_std_limit &&
+      mean.tail<3>().norm() <= config_.gyro_mean_limit_rad_s &&
+      std::abs(mean.head<3>().norm() - gravity_) <=
           config_.accel_norm_tolerance_mps2;
   if (quiet) {
     if (stationary_statistics_ && !states_.empty() &&
         states_.back().state == MotionState::kStationary) {
-      stationary_statistics_->samples.Add(imu);
+      stationary_statistics_->samples.Add(ImuSample(imu));
       stationary_statistics_->last = imu;
     } else {
       stationary_statistics_ =
           ImuStaticStatistics{imus_.front().meas_ts_ns, imu, stats};
     }
+  } else if (ready && stationary_statistics_ && !startup_statistics_) {
+    startup_statistics_ = stationary_statistics_;
+    startup_statistics_->motion_begin = imu.meas_ts_ns;
   }
   states_.push_back({imu.meas_ts_ns, !ready ? MotionState::kUnknown
                       : quiet ? MotionState::kStationary : MotionState::kMoving});

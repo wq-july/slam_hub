@@ -24,7 +24,8 @@ enum class ObservationType {
   kGnssVelocity,
   kZeroVelocity,
   kStructuralGravity,
-  kOther
+  kOther,
+  kGnssPositionHeading
 };
 
 // Outcome of the most recent correction. Recomputed whenever a historical

@@ -7,6 +7,7 @@
 namespace SLAM::Localization {
 struct RecordingConfig {
   bool enabled = false;
+  bool refine_map_on_exit = false;
   std::string directory = "output";
   double map_voxel_size_m = .3;
   std::size_t queue_capacity = 128;

@@ -39,9 +39,12 @@ class MapWorker {
   bool Submit(uint64_t generation, MapKeyframe frame);
   void Correct(uint64_t generation, const Eigen::Isometry3d& correction,
                std::optional<MapGnssFix> fix = {});
+  void ObserveGnss(uint64_t generation, LoopGnssFix fix);
   std::shared_ptr<const LocalMapView> View(uint64_t generation) const;
   std::vector<SubmapUpdate> TakeChanges(uint64_t generation);
   void Flush();
+  // 调用方先停止前端输入并排空地图任务。
+  std::optional<SubmapGraph> FinalGraph(uint64_t generation);
 
  private:
   struct BeginSession {
@@ -53,7 +56,8 @@ class MapWorker {
     std::optional<MapGnssFix> fix;
     Eigen::Isometry3d fix_correction;
   };
-  using Payload = std::variant<BeginSession, MapKeyframe, Navigation>;
+  using Payload =
+      std::variant<BeginSession, MapKeyframe, Navigation, LoopGnssFix, SubmapGraphResult>;
   struct Task {
     uint64_t generation;
     Payload payload;
@@ -64,19 +68,27 @@ class MapWorker {
   void Run();
   void Insert(const MapKeyframe& keyframe);
   void Publish(uint64_t generation);
+  void SubmitGraphResult(SubmapGraphResult result);
 
   const LocalizationConfig config_;
   mutable std::mutex mutex_;
   std::condition_variable changed_, idle_;
   std::deque<Task> tasks_;
   uint64_t generation_ = 0;
+  uint64_t last_loop_fix_ = 0;
   bool stopping_ = false, busy_ = false;
   std::shared_ptr<const LocalMapView> view_;
   std::map<uint64_t, SubmapUpdate> changes_;
   Eigen::Isometry3d requested_navigation_ = Eigen::Isometry3d::Identity();
 
   SubmapManager submaps_;
+  std::deque<LoopGnssFix> pending_loop_fixes_;
+  uint64_t graph_requested_at_ = 0;
+  std::size_t graph_submaps_ = 0;
   std::deque<std::pair<uint64_t, uint64_t>> keyframes_;
+  SubmapGraph::KeyframeClouds refinement_clouds_;
+  std::size_t refinement_cloud_bytes_ = 0;
+  bool refinement_archive_full_ = false;
   std::map<uint64_t, LocalMapView::Submap> indices_;
   Eigen::Isometry3d applied_navigation_ = Eigen::Isometry3d::Identity();
   Eigen::Vector3d latest_position_ = Eigen::Vector3d::Zero();
@@ -84,6 +96,7 @@ class MapWorker {
   uint64_t revision_ = 0;
   uint64_t geometry_keyframe_ = 0;
   std::shared_ptr<const PointCloud::PclCloud> geometry_;
+  LoopClosure loop_closure_;
   std::thread thread_;
 };
 

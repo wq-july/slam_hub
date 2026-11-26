@@ -28,26 +28,30 @@ Eigen::Matrix3d RotationRightJacobian(const Eigen::Vector3d& v) {
   return Eigen::Matrix3d::Identity() - (1 - std::cos(a)) / (a * a) * s +
          (a - std::sin(a)) / (a * a * a) * s * s;
 }
-std::optional<Imu> InterpolateImu(const std::vector<Imu>& samples, uint64_t t) {
-  if (samples.empty() || t < samples.front().meas_ts_ns ||
-      t > samples.back().meas_ts_ns)
-    return {};
-  auto r = std::lower_bound(
-      samples.begin(), samples.end(), t,
-      [](const Imu& i, uint64_t x) { return i.meas_ts_ns < x; });
-  Imu out = *r;
-  if (r->meas_ts_ns != t) {
-    auto l = std::prev(r);
-    auto dt = r->meas_ts_ns - l->meas_ts_ns;
-    if (!dt || dt > 100'000'000) return {};
-    double f = double(t - l->meas_ts_ns) / dt;
-    out.acc = l->acc + f * (r->acc - l->acc);
-    out.gyr = l->gyr + f * (r->gyr - l->gyr);
+std::optional<Imu> InterpolateImu(const Imu& before, const Imu& at_or_after,
+                                 uint64_t time) {
+  if (time < before.meas_ts_ns || time > at_or_after.meas_ts_ns) return {};
+  Imu out = at_or_after;
+  if (at_or_after.meas_ts_ns != time) {
+    const auto dt = at_or_after.meas_ts_ns - before.meas_ts_ns;
+    if (dt > 100'000'000) return {};
+    const double f = double(time - before.meas_ts_ns) / dt;
+    out.acc = before.acc + f * (at_or_after.acc - before.acc);
+    out.gyr = before.gyr + f * (at_or_after.gyr - before.gyr);
   }
-  out.meas_ts_ns = t;
-  out.meas_ts_s = t * 1e-9;
+  out.meas_ts_ns = time;
+  out.meas_ts_s = time * 1e-9;
   if (!out.acc.allFinite() || !out.gyr.allFinite()) return {};
   return out;
+}
+
+std::optional<Imu> InterpolateImu(const std::vector<Imu>& samples, uint64_t t) {
+  const auto right = std::lower_bound(
+      samples.begin(), samples.end(), t,
+      [](const Imu& imu, uint64_t time) { return imu.meas_ts_ns < time; });
+  if (right == samples.end()) return {};
+  const auto left = right == samples.begin() ? right : std::prev(right);
+  return InterpolateImu(*left, *right, t);
 }
 std::vector<Imu> SliceImu(const std::vector<Imu>& samples, uint64_t begin,
                           uint64_t end) {

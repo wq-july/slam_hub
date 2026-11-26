@@ -3,7 +3,7 @@ find_package(Ceres 2.1 REQUIRED)
 find_package(glog REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
-find_package(PCL 1.10 REQUIRED COMPONENTS common filters io)
+find_package(PCL 1.10 REQUIRED COMPONENTS common filters io registration)
 add_subdirectory(modules/system/visualizer)
 
 # ROS-independent implementation. Add new SDK source files here.
@@ -13,7 +13,7 @@ add_library(msf_core SHARED
   modules/lidar/structural_gravity.cpp
   modules/lidar/lidar_worker.cpp
   modules/lidar/static_lidar_calibration.cpp
-  modules/initialization/initialization_optimizer.cpp
+  modules/initialization/optimization.cpp
   modules/imu/predictor.cpp
   modules/filter/filter.cpp
   modules/gnss/gnss_processor.cpp
@@ -22,10 +22,9 @@ add_library(msf_core SHARED
   modules/map/submap_manager.cpp
   modules/map/local_map_view.cpp
   modules/map/map_worker.cpp
-  modules/initialization/initializer.cpp
-  modules/initialization/static_initializer.cpp
-  modules/initialization/motion_initializer.cpp
-  modules/initialization/initialization_aligner.cpp
+  modules/map/plane_refinement.cpp
+  modules/loop_closure/loop_closure.cpp
+  modules/initialization/initialization.cpp
   modules/system/loc_frontend.cpp
   modules/system/localization_system.cpp
   modules/system/recording/result_recorder.cpp
@@ -47,7 +46,7 @@ endif()
 set_target_properties(msf_core PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
 target_include_directories(msf_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(msf_core PUBLIC Eigen3::Eigen glog::glog opencv_core pcl_common
-  PRIVATE Ceres::ceres pcl_filters pcl_io yaml-cpp::yaml-cpp msf_visualizer ${CMAKE_DL_LIBS})
+  PRIVATE Ceres::ceres pcl_filters pcl_io pcl_registration yaml-cpp::yaml-cpp msf_visualizer ${CMAKE_DL_LIBS})
 
 option(MSFSLAM_BUILD_ALGORITHM_CHECKS "Build standalone numerical algorithm checks" OFF)
 if(MSFSLAM_BUILD_ALGORITHM_CHECKS)

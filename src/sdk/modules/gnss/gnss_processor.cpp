@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "common/transform/coordinate.hpp"
+#include "modules/imu/preintegration.hpp"
 #include "modules/imu/stationary_detector.hpp"
 
 namespace SLAM::Localization {
@@ -106,7 +107,9 @@ std::optional<Observation> GnssProcessor::Process(const Gnss& gnss,
   if (!observation.IsMeasurementValid()) return std::nullopt;
   return observation;
 }
-bool IsInitializationFix(const Gnss& fix, const InitializationConfig& c) {
+
+bool GnssProcessor::IsInitializationFix(const Gnss& fix) const {
+  const auto& c = initialization_config_;
   if (!fix.HasValidPosition() || fix.num_sats < c.min_satellites ||
       std::find(c.allowed_statuses.begin(), c.allowed_statuses.end(),
                 fix.status) == c.allowed_statuses.end())
@@ -119,6 +122,8 @@ bool IsInitializationFix(const Gnss& fix, const InitializationConfig& c) {
   }
   return true;
 }
+
+namespace {
 bool SetInitializationOrigin(const Gnss& fix) {
   auto* coordinates = CoordinateTrans::GetInstance();
   if (!coordinates->HasOrigin() &&
@@ -129,90 +134,24 @@ bool SetInitializationOrigin(const Gnss& fix) {
   return coordinates->ProjectPosition(fix.position, fix.height_is_ellipsoidal,
                                       &p);
 }
-void StaticGnssCalibration::Add(const Gnss& fix,
-                                const InitializationConfig& limits) {
-  if (!IsInitializationFix(fix, limits) ||
-      (fix.linear_velocity.allFinite() && fix.linear_velocity.norm() >= .3)) {
-    origin_candidate_.reset();
-    origin_good_ = 0;
-    return;
-  }
-  if (!origin_candidate_ ||
-      fix.measurement_time - origin_last_ > limits.max_gnss_gap_ns) {
-    origin_candidate_ = fix;
-    origin_good_ = 0;
-  }
-  origin_last_ = fix.measurement_time;
-  ++origin_good_;
-  if (!gnss_reference_) gnss_reference_ = fix;
-  if (fix.height_is_ellipsoidal != gnss_reference_->height_is_ellipsoidal)
-    return;
-  Eigen::Vector3d enu;
-  if (CoordinateTrans::GetInstance()->ProjectPosition(
-          fix.position, fix.height_is_ellipsoidal, &enu))
-    antenna_.Add(enu);
-  const bool surveyed = limits.static_reference_lla &&
-                        fix.height_is_ellipsoidal ==
-                            limits.static_reference_height_is_ellipsoidal;
-  const auto& reference =
-      surveyed ? *limits.static_reference_lla : gnss_reference_->position;
-  Eigen::Vector3d offset;
-  if (!CoordinateTrans::GetInstance()->ProjectRelativePosition(
-          fix.position, reference, fix.height_is_ellipsoidal, &offset))
-    return;
-  auto& stats = gnss_[fix.status];
-  if (!stats.position.count) stats.first = fix.measurement_time;
-  stats.last = fix.measurement_time;
-  stats.position.Add(offset);
-}
-
-void StaticGnssCalibration::FinishOrigin(const InitializationConfig& limits) {
-  if (!origin_anchor_ && origin_candidate_ &&
-      origin_good_ >= limits.min_good_samples &&
-      origin_last_ - origin_candidate_->measurement_time >=
-          limits.min_good_duration_ns &&
-      SetInitializationOrigin(*origin_candidate_))
-    origin_anchor_ = origin_candidate_;
-}
-StaticGnssSnapshot StaticGnssCalibration::Snapshot(
-    const InitializationConfig& limits) const {
-  StaticGnssSnapshot result;
-  result.origin = origin_anchor_;
-  if (antenna_.count >= limits.min_good_samples) {
-    result.antenna_mean_enu = antenna_.mean;
-    result.antenna_std_enu = antenna_.Variance().cwiseSqrt();
-  }
-  for (const auto& [status, stats] : gnss_) {
-    const Eigen::Vector3d sigma = stats.position.Variance().cwiseSqrt();
-    const bool surveyed = limits.static_reference_lla && gnss_reference_ &&
-                          gnss_reference_->height_is_ellipsoidal ==
-                              limits.static_reference_height_is_ellipsoidal;
-    if (stats.position.count >= std::max<size_t>(2, limits.min_good_samples) &&
-        stats.last - stats.first >= limits.min_good_duration_ns &&
-        sigma.allFinite())
-      result.estimates.emplace(status, StaticGnssEstimate{
-          stats.position.mean, sigma, stats.position.count, surveyed});
-  }
-  return result;
-}
+}  // namespace
 
 GnssProcessor::GnssProcessor(const LocalizationConfig& config,
-                             TimestampQueue<Observation>& observations,
-                             TimestampQueue<Observation>* graph_observations,
-                             const ImuHistory* imus)
+                             TimeBuffer<Observation, std::multimap>& observations,
+                             const TimeBuffer<Imu, std::deque>* imus)
     : GnssProcessor(config.gnss_position, config.gnss_to_imu.translation()) {
   initialization_config_ = config.gnss_initialization;
   observations_ = &observations;
-  graph_observations_ = graph_observations;
-  imus_ = imus;
+  if (config.lio.enable_initialization_optimization) imus_ = imus;
 }
 
 std::optional<Observation> GnssProcessor::MakeVelocityObservation(
     const Gnss& fix) const {
-  if (!imus_ || !fix.linear_velocity.allFinite() ||
-      fix.linear_velocity.head<2>().norm() < .3)
-    return {};
-  const auto imu = imus_->At(fix.measurement_time);
+  if (!fix.linear_velocity.allFinite()) return {};
+  const auto [before, at_or_after] = imus_->Bracket(fix.measurement_time);
+  if (!at_or_after) return {};
+  const auto imu = InterpolateImu(before ? *before : *at_or_after,
+                                  *at_or_after, fix.measurement_time);
   if (!imu) return {};
   Eigen::Vector3d sigma = initialization_config_.velocity_std;
   for (int i = 0; i < 3; ++i) {
@@ -272,64 +211,105 @@ void GnssProcessor::AdvanceLocked(uint64_t imu_ready) {
     inputs_.pop_front();
     const auto state = detector.StateAt(fix.measurement_time);
     if (state == MotionState::kUnknown) continue;
-    const bool good = IsInitializationFix(fix, initialization_config_);
-    const bool moving = good && fix.linear_velocity.allFinite() &&
-                        fix.linear_velocity.head<2>().norm() >= .3;
-    if (state == MotionState::kStationary && !moving) {
-      motion_since_.reset();
-      if (!stationary_segment_) static_calibration_ = {};
+    const bool good = IsInitializationFix(fix);
+    const auto motion_begin = initializing_ ? detector.FirstMotionTime()
+                                            : std::nullopt;
+    const bool stationary = state == MotionState::kStationary &&
+                            (!motion_begin || fix.measurement_time < *motion_begin);
+    if (stationary) {
+      if (!stationary_segment_) ResetStaticStatistics();
       stationary_segment_ = true;
-      static_calibration_.Add(fix, initialization_config_);
-      static_calibration_.FinishOrigin(initialization_config_);
-      continue;
-    }
-    if (stationary_segment_) {
-      last_static_ = static_calibration_.Snapshot(initialization_config_);
+      if (good && (!fix.linear_velocity.allFinite() ||
+                   fix.linear_velocity.norm() < .3)) {
+        AddStaticFix(fix);
+      } else {
+        origin_candidates_.clear();
+      }
+    } else if (stationary_segment_) {
+      last_static_ = MakeStaticSnapshot();
       stationary_segment_ = false;
-    }
-    if (moving) {
-      if (!motion_since_ ||
-          fix.measurement_time - last_gnss_motion_ >
-              initialization_config_.max_gnss_gap_ns)
-        motion_since_ = fix.measurement_time;
-      last_gnss_motion_ = fix.measurement_time;
     }
     if (initializing_ && !good) continue;
     if (!CoordinateTrans::GetInstance()->HasOrigin() &&
-        (!good || !SetInitializationOrigin(fix)))
+        (stationary || !good || !SetInitializationOrigin(fix)))
       continue;
     if (auto observation = Process(fix, initializing_)) {
-      if (const auto it = last_static_.estimates.find(fix.status);
-          it != last_static_.estimates.end()) {
+      if (const auto it = last_static_.std_by_status.find(fix.status);
+          it != last_static_.std_by_status.end()) {
         auto diagonal = observation->noise_covariance_.diagonal();
-        diagonal = diagonal.cwiseMax(it->second.std_enu_m.array().square().matrix());
-      }
-      if (initializing_ && graph_observations_) {
-        Observation graph;
-        graph.timestamp_ = fix.measurement_time;
-        graph.type_ = ObservationType::kGnss;
-        graph.gnss_fix_ = observation->gnss_fix_;
-        graph.measurement_ = observation->measurement_;
-        graph.noise_covariance_ = observation->noise_covariance_;
-        graph_observations_->Push(graph.timestamp_, std::move(graph));
+        diagonal = diagonal.cwiseMax(it->second.array().square().matrix());
       }
       observations_->Push(fix.measurement_time, std::move(*observation));
-      if (initializing_ && good) {
+      if (initializing_ && !stationary && imus_) {
         if (auto velocity = MakeVelocityObservation(fix)) {
-          if (graph_observations_) {
-            Observation graph;
-            graph.timestamp_ = fix.measurement_time;
-            graph.type_ = ObservationType::kGnssVelocity;
-            graph.measurement_ = velocity->measurement_;
-            graph.noise_covariance_ = velocity->noise_covariance_;
-            graph_observations_->Push(graph.timestamp_, std::move(graph));
-          }
           observations_->Push(fix.measurement_time, std::move(*velocity));
         }
       }
     }
   }
 }
+
+void GnssProcessor::AddStaticFix(const Gnss& fix) {
+  const auto& limits = initialization_config_;
+  if (static_origin_) {
+    AccumulateStaticPosition(fix);
+    return;
+  }
+
+  // 保留建立原点所需的连续样本，世界 ENU 就绪后统一计入统计。
+  if (!origin_candidates_.empty() &&
+      fix.measurement_time - origin_candidates_.back().measurement_time >
+          limits.max_gnss_gap_ns)
+    origin_candidates_.clear();
+  origin_candidates_.push_back(fix);
+  if (origin_candidates_.size() < limits.min_good_samples ||
+      fix.measurement_time - origin_candidates_.front().measurement_time <
+          limits.min_good_duration_ns)
+    return;
+  if (SetInitializationOrigin(origin_candidates_.front())) {
+    static_origin_ = origin_candidates_.front();
+    for (const auto& sample : origin_candidates_) AccumulateStaticPosition(sample);
+  }
+  origin_candidates_.clear();
+}
+
+void GnssProcessor::AccumulateStaticPosition(const Gnss& fix) {
+  Eigen::Vector3d enu;
+  if (!CoordinateTrans::GetInstance()->ProjectPosition(
+          fix.position, fix.height_is_ellipsoidal, &enu))
+    return;
+  static_antenna_.Add(enu);
+  auto& stats = static_by_status_[fix.status];
+  if (!stats.position.Count()) stats.first = fix.measurement_time;
+  stats.last = fix.measurement_time;
+  stats.position.Add(enu);
+}
+
+StaticGnssSnapshot GnssProcessor::MakeStaticSnapshot() const {
+  const auto& limits = initialization_config_;
+  StaticGnssSnapshot result;
+  result.origin = static_origin_;
+  if (static_antenna_.Count() >= limits.min_good_samples) {
+    result.antenna_mean_enu = static_antenna_.Mean();
+    result.antenna_std_enu = static_antenna_.StandardDeviation();
+  }
+  for (const auto& [status, stats] : static_by_status_) {
+    const Eigen::Vector3d sigma = stats.position.StandardDeviation();
+    if (stats.position.Count() >= std::max<size_t>(2, limits.min_good_samples) &&
+        stats.last - stats.first >= limits.min_good_duration_ns &&
+        sigma.allFinite())
+      result.std_by_status.emplace(status, sigma);
+  }
+  return result;
+}
+
+void GnssProcessor::ResetStaticStatistics() {
+  static_origin_.reset();
+  origin_candidates_.clear();
+  static_by_status_.clear();
+  static_antenna_ = {};
+}
+
 void GnssProcessor::FinishInitialization() {
   std::lock_guard<std::mutex> lock(mutex_);
   initializing_ = false;
@@ -337,26 +317,13 @@ void GnssProcessor::FinishInitialization() {
 void GnssProcessor::Reset() {
   std::lock_guard<std::mutex> lock(mutex_);
   inputs_.clear();
-  static_calibration_ = {};
+  ResetStaticStatistics();
   last_static_ = {};
-  motion_since_.reset();
-  last_gnss_motion_ = 0;
   stationary_segment_ = false;
   initializing_ = true;
 }
 StaticGnssSnapshot GnssProcessor::StaticStatistics() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return stationary_segment_ ? static_calibration_.Snapshot(initialization_config_)
-                             : last_static_;
-}
-std::optional<uint64_t> GnssProcessor::MotionSince() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!motion_since_) return {};
-  const auto stats = StationaryDetector::GetInstance().Statistics();
-  if (!stats || (stats->last.meas_ts_ns > last_gnss_motion_ &&
-                 stats->last.meas_ts_ns - last_gnss_motion_ >
-                     initialization_config_.max_gnss_gap_ns))
-    return {};
-  return motion_since_;
+  return stationary_segment_ ? MakeStaticSnapshot() : last_static_;
 }
 }  // namespace SLAM::Localization

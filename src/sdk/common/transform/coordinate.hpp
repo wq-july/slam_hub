@@ -48,11 +48,6 @@ class CoordinateTrans {
   // origin.
   bool ProjectPosition(const Eigen::Vector3d& position,
                        bool height_is_ellipsoidal, Eigen::Vector3d* enu) const;
-  // 计算相对指定基准的 ENU，独立于进程世界原点。两点使用同一高程基准。
-  bool ProjectRelativePosition(const Eigen::Vector3d& position,
-                               const Eigen::Vector3d& reference,
-                               bool height_is_ellipsoidal,
-                               Eigen::Vector3d* enu) const;
 
   // Compute distance by lla, return m
   double ComputeDistanceByLLH(const Eigen::Vector3d& p1,

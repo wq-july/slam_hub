@@ -13,6 +13,8 @@ Eigen::Matrix3d SkewMatrix(const Eigen::Vector3d& v);
 Eigen::Quaterniond RotationExp(const Eigen::Vector3d& v);
 Eigen::Vector3d RotationLog(Eigen::Quaterniond q);
 Eigen::Matrix3d RotationRightJacobian(const Eigen::Vector3d& v);
+std::optional<Imu> InterpolateImu(const Imu& before, const Imu& at_or_after,
+                                 uint64_t time);
 std::optional<Imu> InterpolateImu(const std::vector<Imu>& imus, uint64_t time);
 // 两个边界都插值，不允许外推或跨越超过 100 ms 的缺口。
 std::vector<Imu> SliceImu(const std::vector<Imu>& imus, uint64_t begin,

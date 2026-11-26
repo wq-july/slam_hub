@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -90,11 +89,11 @@ struct GnssPositionConfig {
   bool IsValid() const;
 };
 
-// GNSS-only state initialization. Missing receiver std values use the explicit
-// priors below; fusion noise floors are never used as quality evidence.
+// 联合初始化使用的 GNSS 质量门限及状态先验。
+// 接收机缺少标准差时使用这里的先验。
 struct InitializationConfig {
-  double min_speed = 1.0;
-  double max_angular_speed = 0.35;
+  double heading_min_speed_mps = 0.;  // 0 时允许直接使用两帧位置差分启动联合优化。
+  double heading_max_angular_speed_rad_s = .05;
   Eigen::Vector3d position_std = Eigen::Vector3d(3.0, 3.0, 5.0);
   Eigen::Vector3d velocity_std = Eigen::Vector3d::Constant(0.5);
   double roll_pitch_std = 0.1;
@@ -111,14 +110,6 @@ struct InitializationConfig {
   size_t min_good_samples = 5;
   uint64_t min_good_duration_ns = 500'000'000;
   uint64_t max_gnss_gap_ns = 1'000'000'000;
-  // If GNSS leads the IMU cache, align its position back to the latest IMU.
-  uint64_t max_imu_time_offset_ns = 20'000'000;
-  // 运动航向种子需要持续通过速度、角速度和方向不确定度检查。
-  uint64_t heading_duration_ns = 1'000'000'000;
-  // 可选的已知静止天线参考点，LLA 顺序为经度、纬度、高程。
-  std::optional<Eigen::Vector3d> static_reference_lla;
-  bool static_reference_height_is_ellipsoidal = true;
-  bool IsValid() const;
 };
 
 // Algorithm parameters will be added alongside their implementations.
@@ -137,7 +128,7 @@ struct LocalizationConfig {
   } topics;
 
   bool enable_image = false;
-  bool enable_lidar = false;
+  bool enable_lidar = true;
   bool enable_gnss = true;
   bool image_compressed = true;
   std::string wheel_format = "odometry";  // odometry or navinst_obd

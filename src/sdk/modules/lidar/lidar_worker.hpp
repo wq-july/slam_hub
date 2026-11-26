@@ -7,8 +7,7 @@
 #include <mutex>
 #include <thread>
 
-#include "common/timestamp_queue.hpp"
-#include "modules/imu/imu_history.hpp"
+#include "common/time_buffer.hpp"
 #include "modules/lidar/lidar_processor.hpp"
 #include "modules/lidar/static_lidar_calibration.hpp"
 
@@ -24,8 +23,7 @@ class LidarWorker {
     bool stationary = false;
   };
   explicit LidarWorker(const LocalizationConfig& config,
-                       TimestampQueue<Observation>& observations,
-                       TimestampQueue<Observation>* graph_observations = nullptr);
+                       TimeBuffer<Observation, std::multimap>& observations);
   ~LidarWorker();
 
   bool SetPointCloud(std::shared_ptr<const PointCloud> cloud);
@@ -33,12 +31,11 @@ class LidarWorker {
   bool NeedsFullStaticReference() const {
     return initializing_.load() && !has_static_reference_.load();
   }
-  bool Advance(const ImuHistory& imus, std::optional<uint64_t> prediction_ready,
+  bool Advance(const TimeBuffer<Imu, std::deque>& imus, std::optional<uint64_t> prediction_ready,
                const std::function<std::optional<SensorState>(uint64_t)>& state_at,
                std::shared_ptr<const LocalMapView> map,
-               std::optional<uint64_t> moving_since, uint64_t min_time);
-  bool AdvanceInitialization(const ImuHistory& imus,
-                             std::optional<uint64_t> moving_since);
+               uint64_t min_time);
+  bool AdvanceInitialization(const TimeBuffer<Imu, std::deque>& imus);
   StaticLidarSnapshot StaticStatistics() const;
   void FinishInitialization();
   void SetInputEvictionEnabled(bool enabled);
@@ -56,8 +53,8 @@ class LidarWorker {
   void Run();
 
   const LidarProcessor processor_;
-  TimestampQueue<Observation>& observations_;
-  TimestampQueue<Observation>* graph_observations_;
+  const double stationary_speed_limit_;
+  TimeBuffer<Observation, std::multimap>& observations_;
   std::atomic<bool> initializing_{true};
   std::atomic<bool> has_static_reference_{false};
   StaticLidarCalibration calibration_;

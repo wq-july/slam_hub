@@ -2,6 +2,7 @@
 
 #include <glog/logging.h>
 #include <pcl/io/pcd_io.h>
+#include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <iomanip>
 #include <optional>
 #include <sstream>
+#include <system_error>
 #include <thread>
 #include <variant>
 
@@ -20,6 +22,7 @@
 #include "common/transform/coordinate.hpp"
 #include "common/transform/reference_projector.hpp"
 #include "modules/map/display_map.hpp"
+#include "modules/map/plane_refinement.hpp"
 
 namespace SLAM::Localization {
 namespace {
@@ -39,8 +42,12 @@ struct Frame {
   std::shared_ptr<const PointCloud::PclCloud> cloud;
 };
 struct End {};
+struct FinalGraph {
+  SubmapGraph graph;
+  MappingConfig mapping;
+};
 using Task = std::variant<Begin, States, ReferenceState, Frame, SubmapUpdate,
-                          GnssDiagnostics, End>;
+                          GnssDiagnostics, End, FinalGraph>;
 size_t Bytes(const Task& task) {
   size_t bytes = sizeof(Task);
   if (auto p = std::get_if<States>(&task))
@@ -48,7 +55,16 @@ size_t Bytes(const Task& task) {
   if (auto p = std::get_if<Frame>(&task))
     bytes += p->cloud->points.capacity() * sizeof(PointCloud::PointType);
   if (auto p = std::get_if<SubmapUpdate>(&task))
-    bytes += p->points->points.capacity() * sizeof(PointCloud::PointType);
+    bytes += p->points->points.capacity() * sizeof(PointCloud::PointType) +
+             (p->keyframes ? p->keyframes->capacity() * sizeof(Pose) : 0);
+  if (auto p = std::get_if<FinalGraph>(&task)) {
+    bytes += p->graph.nodes.capacity() * sizeof(SubmapGraph::Node) +
+             p->graph.edges.capacity() * sizeof(SubmapGraph::Edge) +
+             p->graph.keyframe_clouds.size() * sizeof(SubmapGraph::KeyframeClouds::value_type);
+    for (const auto& node : p->graph.nodes)
+      bytes += node.fixes.capacity() * sizeof(SubmapGraph::Fix) +
+               node.loop_fixes.capacity() * sizeof(LoopGnssFix);
+  }
   return bytes;
 }
 bool Valid(const Pose& p) {
@@ -113,6 +129,196 @@ struct PoseFiles {
     if (tum.is_open()) tum.close();
   }
 };
+
+void WriteKeyframePoses(PoseFiles& output, const SubmapUpdate& submap) {
+  if (!submap.keyframes) return;
+  const Eigen::Quaterniond anchor(submap.enu_from_submap.linear());
+  for (const auto& pose : *submap.keyframes)
+    output.Write({pose.timestamp, submap.enu_from_submap * pose.position,
+                  (anchor * pose.orientation).normalized()});
+}
+
+std::vector<double> Vector(const Eigen::Vector3d& v) {
+  return {v.x(), v.y(), v.z()};
+}
+std::vector<double> Transform(const Eigen::Isometry3d& pose) {
+  const Eigen::Quaterniond q(pose.linear());
+  return {pose.translation().x(), pose.translation().y(), pose.translation().z(),
+          q.x(), q.y(), q.z(), q.w()};
+}
+
+void SaveGraph(const fs::path& session, FinalGraph& task, double map_voxel) {
+  if (!task.graph.keyframe_clouds.empty()) {
+    const auto directory = session / "keyframes";
+    std::error_code error;
+    fs::create_directories(directory, error);
+    if (error) {
+      LOG(WARNING) << "离线关键帧点云目录创建失败: " << error.message();
+      task.graph.keyframe_clouds.clear();
+    }
+    for (auto it = task.graph.keyframe_clouds.begin(); it != task.graph.keyframe_clouds.end();) {
+      const auto path = directory / (std::to_string(it->first) + ".pcd");
+      try {
+        if (pcl::io::savePCDFileBinary(path.string(), *it->second) == 0) {
+          ++it;
+          continue;
+        }
+      } catch (const pcl::IOException& error) {
+        LOG(WARNING) << error.what();
+      }
+      LOG(WARNING) << "离线关键帧点云保存失败: " << path;
+      it = task.graph.keyframe_clouds.erase(it);
+    }
+  }
+  YAML::Node document;
+  document["version"] = 1;
+  document["map_voxel_size_m"] = map_voxel;
+  document["submap_voxel_size_m"] = task.mapping.submap_voxel_size_m;
+  document["relative_position_std_m"] = task.mapping.relative_position_std_m;
+  document["relative_yaw_std_rad"] = task.mapping.relative_yaw_std_rad;
+  document["nodes"] = YAML::Node(YAML::NodeType::Sequence);
+  document["loop_edges"] = YAML::Node(YAML::NodeType::Sequence);
+  for (const auto& node : task.graph.nodes) {
+    YAML::Node entry;
+    entry["timestamp_ns"] = node.timestamp;
+    entry["anchor"] = Transform(node.anchor);
+    entry["from_previous"] = Transform(node.from_previous);
+    entry["gnss"] = YAML::Node(YAML::NodeType::Sequence);
+    entry["keyframes"] = YAML::Node(YAML::NodeType::Sequence);
+    for (const auto& fix : node.fixes) {
+      YAML::Node sample;
+      sample["local"] = Vector(fix.local);
+      sample["measurement"] = Vector(fix.measurement);
+      sample["sigma"] = Vector(fix.sigma);
+      entry["gnss"].push_back(sample);
+    }
+    if (node.keyframes)
+      for (const auto& pose : *node.keyframes) {
+        YAML::Node keyframe;
+        keyframe["timestamp_ns"] = pose.timestamp;
+        keyframe["local"] = Transform(Eigen::Translation3d(pose.position) * pose.orientation);
+        if (task.graph.keyframe_clouds.count(pose.timestamp)) keyframe["has_cloud"] = true;
+        entry["keyframes"].push_back(keyframe);
+      }
+    document["nodes"].push_back(entry);
+  }
+  for (const auto& edge : task.graph.edges) {
+    YAML::Node entry;
+    entry["history"] = edge.history + 1;
+    entry["current"] = edge.current + 1;
+    entry["relative"] = Transform(edge.relative);
+    const Eigen::Matrix<double, 4, 4, Eigen::RowMajor> info = edge.sqrt_information;
+    entry["sqrt_information"] = std::vector<double>(info.data(), info.data() + info.size());
+    document["loop_edges"].push_back(entry);
+  }
+  YAML::Emitter yaml;
+  yaml.SetDoublePrecision(17);
+  yaml << document;
+  if (!yaml.good()) throw std::runtime_error("Cannot serialize submap graph");
+  const auto temporary = session / "submap_graph.tmp.yaml";
+  std::ofstream output;
+  Open(output, temporary);
+  output << yaml.c_str() << '\n';
+  output.close();
+  fs::rename(temporary, session / "submap_graph.yaml");
+}
+
+template <int Size>
+Eigen::Matrix<double, Size, 1> ReadVector(const YAML::Node& node) {
+  if (!node.IsSequence() || node.size() != Size)
+    throw std::runtime_error("Invalid submap graph vector dimensions");
+  Eigen::Matrix<double, Size, 1> value;
+  for (int i = 0; i < Size; ++i) value[i] = node[i].as<double>();
+  if (!value.allFinite()) throw std::runtime_error("Non-finite submap graph vector");
+  return value;
+}
+Eigen::Isometry3d ReadTransform(const YAML::Node& node) {
+  const auto v = ReadVector<7>(node);
+  const Eigen::Quaterniond q(v[6], v[3], v[4], v[5]);
+  if (std::abs(q.norm() - 1) > 1e-6)
+    throw std::runtime_error("Invalid submap graph quaternion");
+  return Eigen::Translation3d(v.head<3>()) * q.normalized();
+}
+FinalGraph LoadGraph(const fs::path& session, double& map_voxel) {
+  const auto yaml = YAML::LoadFile((session / "submap_graph.yaml").string());
+  if (yaml["version"].as<int>() != 1 || !yaml["nodes"].IsSequence() ||
+      !yaml["loop_edges"].IsSequence())
+    throw std::runtime_error("Unsupported submap graph checkpoint");
+  FinalGraph task;
+  task.mapping.submap_voxel_size_m = yaml["submap_voxel_size_m"].as<double>();
+  task.mapping.relative_position_std_m = yaml["relative_position_std_m"].as<double>();
+  task.mapping.relative_yaw_std_rad = yaml["relative_yaw_std_rad"].as<double>();
+  map_voxel = yaml["map_voxel_size_m"].as<double>();
+  if (!task.mapping.IsValid() || !std::isfinite(map_voxel) || map_voxel < .01 || map_voxel > 10)
+    throw std::runtime_error("Invalid submap graph settings");
+  for (const auto& entry : yaml["nodes"]) {
+    SubmapGraph::Node node;
+    node.timestamp = entry["timestamp_ns"].as<uint64_t>();
+    node.anchor = ReadTransform(entry["anchor"]);
+    node.from_previous = ReadTransform(entry["from_previous"]);
+    for (const auto& sample : entry["gnss"]) {
+      const Eigen::Vector3d sigma = ReadVector<3>(sample["sigma"]);
+      if ((sigma.array() <= 0).any()) throw std::runtime_error("Invalid GNSS sigma");
+      node.fixes.push_back({ReadVector<3>(sample["local"]),
+                            ReadVector<3>(sample["measurement"]), sigma});
+    }
+    auto poses = std::make_shared<std::vector<Pose>>();
+    for (const auto& keyframe : entry["keyframes"]) {
+      const auto local = ReadTransform(keyframe["local"]);
+      const auto time = keyframe["timestamp_ns"].as<uint64_t>();
+      poses->push_back({time, local.translation(), Eigen::Quaterniond(local.linear())});
+      if (keyframe["has_cloud"].as<bool>(false)) {
+        auto cloud = std::make_shared<PointCloud::PclCloud>();
+        const auto path = session / "keyframes" / (std::to_string(time) + ".pcd");
+        if (pcl::io::loadPCDFile(path.string(), *cloud) == 0 && !cloud->empty())
+          task.graph.keyframe_clouds.emplace(time, std::move(cloud));
+        else
+          LOG(WARNING) << "离线关键帧点云无法读取: " << path;
+      }
+    }
+    node.keyframes = std::move(poses);
+    auto points = std::make_shared<PointCloud::PclCloud>();
+    const auto pcd = session / "submaps" / (std::to_string(task.graph.nodes.size() + 1) + ".pcd");
+    if (pcl::io::loadPCDFile(pcd.string(), *points) < 0 || points->empty())
+      throw std::runtime_error("Cannot read graph submap: " + pcd.string());
+    node.points = std::move(points);
+    task.graph.nodes.push_back(std::move(node));
+  }
+  for (const auto& entry : yaml["loop_edges"]) {
+    const auto h = entry["history"].as<std::size_t>(), c = entry["current"].as<std::size_t>();
+    if (!h || h >= c || c > task.graph.nodes.size())
+      throw std::runtime_error("Invalid submap graph edge indices");
+    const auto values = ReadVector<16>(entry["sqrt_information"]);
+    const Eigen::Map<const Eigen::Matrix<double, 4, 4, Eigen::RowMajor>> info(values.data());
+    task.graph.edges.push_back({h - 1, c - 1, ReadTransform(entry["relative"]), info});
+  }
+  return task;
+}
+
+void SaveRefinedMap(const fs::path& session, FinalGraph task, double map_voxel) {
+  if (!LoopClosure::Refine(task.graph, task.mapping))
+    throw std::runtime_error("Global submap optimization failed");
+  RefineMapPlanes(task.graph, task.mapping.submap_voxel_size_m);
+  DisplayMap map(map_voxel);
+  PoseFiles poses;
+  poses.Start(session, "trajectory_refined.tmp");
+  for (std::size_t i = 0; i < task.graph.nodes.size(); ++i) {
+    const auto& node = task.graph.nodes[i];
+    SubmapUpdate update{i + 1, node.timestamp, node.anchor, node.points, node.keyframes};
+    map.SetSubmap(update);
+    WriteKeyframePoses(poses, update);
+  }
+  poses.Close();
+  const auto cloud = map.Snapshot();
+  const auto temporary = session / "global_map_refined.tmp.pcd";
+  if (cloud.empty() || pcl::io::savePCDFileBinary(temporary.string(), cloud) < 0)
+    throw std::runtime_error("Refined PCD write failed");
+  fs::rename(temporary, session / "global_map_refined.pcd");
+  fs::rename(session / "trajectory_refined.tmp.csv", session / "trajectory_refined.csv");
+  fs::rename(session / "trajectory_refined.tmp.tum", session / "trajectory_refined.tum");
+  LOG(INFO) << "最终精修地图已保存: " << session << " keyframes=" << poses.count
+            << " points=" << cloud.size();
+}
 template <typename F>
 void ReadPoses(const fs::path& path, F visitor) {
   std::ifstream in(path);
@@ -280,6 +486,17 @@ struct ResultRecorder::Impl {
     gnss_diagnostics << '\n';
   }
   void Handle(const End&) { Finish(); }
+  void Handle(FinalGraph task) {
+    if (!open) return;
+    Finish();
+    try {
+      SaveGraph(session, task, config.map_voxel_size_m);
+      LOG(INFO) << "开始最终地图精修: " << session;
+      SaveRefinedMap(session, std::move(task), config.map_voxel_size_m);
+    } catch (const std::exception& error) {
+      LOG(ERROR) << "在线地图已保存，最终精修失败: " << error.what();
+    }
+  }
   void Handle(const ReferenceState& r) {
     ++reference_inputs;
     references.insert_or_assign(r.timestamp, r);
@@ -311,6 +528,7 @@ struct ResultRecorder::Impl {
     if (!recorded_submaps.empty()) {
       fs::create_directories(session / "submaps");
       std::ofstream poses;
+      PoseFiles optimized;
       Open(poses, session / "submaps.csv");
       poses << "id,timestamp_ns,x,y,z,qx,qy,qz,qw,points\n";
       for (const auto& [id, submap] : recorded_submaps) {
@@ -319,6 +537,10 @@ struct ResultRecorder::Impl {
         poses << id << ',' << submap.timestamp << ',' << t.x() << ',' << t.y()
               << ',' << t.z() << ',' << q.x() << ',' << q.y() << ',' << q.z()
               << ',' << q.w() << ',' << submap.points->size() << '\n';
+        if (submap.keyframes && !submap.keyframes->empty()) {
+          if (!optimized.csv.is_open()) optimized.Start(session, "trajectory_optimized");
+          WriteKeyframePoses(optimized, submap);
+        }
         if (pcl::io::savePCDFileBinary(
                 (session / "submaps" / (std::to_string(id) + ".pcd")).string(),
                 *submap.points) != 0)
@@ -418,7 +640,8 @@ struct ResultRecorder::Impl {
           }
         }
         space.notify_all();
-        if (task) std::visit([&](const auto& v) { Handle(v); }, *task);
+        if (task)
+          std::visit([&](auto&& v) { Handle(std::move(v)); }, std::move(*task));
         if (Clock::now() - flushed >= std::chrono::seconds(1)) {
           Flush();
           flushed = Clock::now();
@@ -495,6 +718,21 @@ bool ResultRecorder::LogMapFrame(
   return enabled() && cloud && impl_->Push(Frame{t, std::move(cloud)});
 }
 bool ResultRecorder::EndSession() { return enabled() && impl_->Push(End{}); }
+bool ResultRecorder::FinalizeMap(SubmapGraph graph, const MappingConfig& mapping) {
+  return enabled() && !graph.nodes.empty() &&
+         impl_->Push(FinalGraph{std::move(graph), mapping});
+}
+bool ResultRecorder::RefineRecordedMap(const std::string& directory) {
+  try {
+    double map_voxel = 0;
+    auto task = LoadGraph(directory, map_voxel);
+    SaveRefinedMap(directory, std::move(task), map_voxel);
+    return true;
+  } catch (const std::exception& error) {
+    LOG(ERROR) << "最终精修失败: " << error.what();
+    return false;
+  }
+}
 bool ResultRecorder::LogSubmap(SubmapUpdate submap) {
   return enabled() && submap.points &&
          submap.enu_from_submap.matrix().allFinite() &&

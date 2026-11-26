@@ -13,6 +13,7 @@
 #include "initialization_replay.hpp"
 #include "modules/lidar/point_cloud_preprocessor.hpp"
 #include "modules/system/localization_system.h"
+#include "modules/system/recording/result_recorder.hpp"
 using namespace SLAM::Localization;
 using namespace SLAM::Localization::adapter;
 template <class M>
@@ -28,6 +29,8 @@ M Decode(const std::vector<uint8_t>& b) {
 int main(int argc, char** argv) {
   google::InitGoogleLogging(argv[0]);
   FLAGS_logtostderr = true;
+  if (argc == 3 && std::string(argv[1]) == "--refine-map")
+    return ResultRecorder::RefineRecordedMap(argv[2]) ? 0 : 1;
   if (argc == 2 && std::string(argv[1]) == "--check-wheel-encoder") {
     msfslam::msg::WheelEncoder message;
     message.header.stamp.sec = 1;
@@ -111,7 +114,7 @@ int main(int argc, char** argv) {
   InitializationReplay init(config);
   PointCloudPreprocessor pre(config.point_cloud_preprocess);
   std::ifstream input(argv[2], std::ios::binary);
-  std::optional<InitializationResult> result;
+  bool result = false;
   std::optional<SensorState> sdk_state;
   std::ofstream trace;
   if (complete) {
@@ -273,18 +276,17 @@ int main(int argc, char** argv) {
     std::cout << "local ba=" << local->nominal_state_.ba().transpose()
               << " bg=" << local->nominal_state_.bg().transpose() << '\n';
   if (result)
-    std::cout << "world ba=" << result->state.nominal_state_.ba().transpose()
-              << " bg=" << result->state.nominal_state_.bg().transpose()
+    std::cout << "world ba=" << init.state().nominal_state_.ba().transpose()
+              << " bg=" << init.state().nominal_state_.bg().transpose()
               << '\n';
   if (result && argc == 4) {
     std::ofstream output(argv[3]);
     output << std::setprecision(17);
     output << "timestamp_ns,px,py,pz,vx,vy,vz,qx,qy,qz,qw\n";
-    for (const auto& frame : result->frames) {
-      const auto enu_state = frame.state;
+    for (const auto& enu_state : init.states()) {
       const auto& state = enu_state.nominal_state_;
       const auto q = state.q();
-      output << frame.state.timestamp_;
+      output << enu_state.timestamp_;
       for (double value :
            {state.p().x(), state.p().y(), state.p().z(), state.v().x(),
             state.v().y(), state.v().z(), q.x(), q.y(), q.z(), q.w()})
